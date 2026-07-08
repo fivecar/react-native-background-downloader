@@ -3,6 +3,7 @@ package com.eko.utils
 import android.content.Context
 import android.content.SharedPreferences
 import com.eko.Downloader
+import com.eko.RNBackgroundDownloaderModuleImpl
 import com.eko.RNBGDTaskConfig
 import com.eko.RNBGDUploadTaskConfig
 import com.google.gson.Gson
@@ -15,6 +16,7 @@ import com.google.gson.reflect.TypeToken
 class StorageManager(context: Context, private val name: String) {
 
     companion object {
+        private const val TAG = "StorageManager"
         private const val KEY_DOWNLOAD_ID_TO_CONFIG = "_downloadIdToConfig"
         private const val KEY_PAUSED_DOWNLOADS = "_pausedDownloads"
         private const val KEY_ACTIVE_DOWNLOADS = "_activeDownloads"
@@ -29,26 +31,36 @@ class StorageManager(context: Context, private val name: String) {
      * Save download ID to config mapping.
      */
     fun saveDownloadIdToConfigMap(downloadIdToConfig: Map<Long, RNBGDTaskConfig>) {
-        val gson = Gson()
-        // Create a defensive copy to prevent ConcurrentModificationException
-        val mapCopy = HashMap(downloadIdToConfig)
-        val str = gson.toJson(mapCopy)
+        try {
+            val gson = Gson()
+            // Create a defensive copy to prevent ConcurrentModificationException
+            val mapCopy = HashMap(downloadIdToConfig)
+            val str = gson.toJson(mapCopy)
 
-        sharedPreferences.edit()
-            .putString("$name$KEY_DOWNLOAD_ID_TO_CONFIG", str)
-            .commit() // Use commit() for synchronous save
+            sharedPreferences.edit()
+                .putString("$name$KEY_DOWNLOAD_ID_TO_CONFIG", str)
+                .commit() // Use commit() for synchronous save
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save download config: ${e.message}")
+            e.printStackTrace()
+        }
     }
 
     /**
      * Load download ID to config mapping.
      */
     fun loadDownloadIdToConfigMap(): MutableMap<Long, RNBGDTaskConfig> {
-        val str = sharedPreferences.getString("$name$KEY_DOWNLOAD_ID_TO_CONFIG", null)
+        try {
+            val str = sharedPreferences.getString("$name$KEY_DOWNLOAD_ID_TO_CONFIG", null)
 
-        if (str != null && str.isNotEmpty()) {
-            val gson = Gson()
-            val mapType = object : TypeToken<Map<Long, RNBGDTaskConfig>>() {}.type
-            return gson.fromJson(str, mapType)
+            if (str != null && str.isNotEmpty()) {
+                val gson = Gson()
+                val mapType = object : TypeToken<Map<Long, RNBGDTaskConfig>>() {}.type
+                return gson.fromJson(str, mapType)
+            }
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to load download config: ${e.message}")
+            e.printStackTrace()
         }
         return mutableMapOf()
     }
@@ -57,10 +69,14 @@ class StorageManager(context: Context, private val name: String) {
      * Save progress configuration.
      */
     fun saveProgressConfig(progressInterval: Long, progressMinBytes: Long) {
-        sharedPreferences.edit()
-            .putInt("$name$KEY_PROGRESS_INTERVAL", progressInterval.toInt())
-            .putLong("$name$KEY_PROGRESS_MIN_BYTES", progressMinBytes)
-            .apply()
+        try {
+            sharedPreferences.edit()
+                .putInt("$name$KEY_PROGRESS_INTERVAL", progressInterval.toInt())
+                .putLong("$name$KEY_PROGRESS_MIN_BYTES", progressMinBytes)
+                .apply()
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save config: ${e.message}")
+        }
     }
 
     /**
@@ -68,29 +84,43 @@ class StorageManager(context: Context, private val name: String) {
      * @return Pair of (progressInterval, progressMinBytes)
      */
     fun loadProgressConfig(): Pair<Long, Long> {
-        val progressIntervalScope = sharedPreferences.getInt("$name$KEY_PROGRESS_INTERVAL", 0)
-        val interval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else 0L
+        try {
+            val progressIntervalScope = sharedPreferences.getInt("$name$KEY_PROGRESS_INTERVAL", 0)
+            val interval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else 0L
 
-        val progressMinBytesScope = sharedPreferences.getLong("$name$KEY_PROGRESS_MIN_BYTES", 0)
-        val minBytes = if (progressMinBytesScope > 0) progressMinBytesScope else 0L
+            val progressMinBytesScope = sharedPreferences.getLong("$name$KEY_PROGRESS_MIN_BYTES", 0)
+            val minBytes = if (progressMinBytesScope > 0) progressMinBytesScope else 0L
 
-        return Pair(interval, minBytes)
+            return Pair(interval, minBytes)
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to load config: ${e.message}")
+            return Pair(0L, 0L)
+        }
     }
 
     /**
      * Save a boolean value synchronously.
      */
     fun saveBooleanSync(key: String, value: Boolean) {
-        sharedPreferences.edit()
-            .putBoolean("$name$key", value)
-            .apply()
+        try {
+            sharedPreferences.edit()
+                .putBoolean("$name$key", value)
+                .apply()
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save boolean $key: ${e.message}")
+        }
     }
 
     /**
      * Get a boolean value synchronously.
      */
     fun getBooleanSync(key: String, defaultValue: Boolean): Boolean {
-        return sharedPreferences.getBoolean("$name$key", defaultValue)
+        return try {
+            sharedPreferences.getBoolean("$name$key", defaultValue)
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to get boolean $key: ${e.message}")
+            defaultValue
+        }
     }
 
     /**
@@ -111,46 +141,56 @@ class StorageManager(context: Context, private val name: String) {
      * Save paused downloads map.
      */
     fun savePausedDownloads(pausedDownloads: Map<String, Downloader.PausedDownloadInfo>) {
-        val gson = Gson()
-        val mapCopy = pausedDownloads.mapValues { (_, info) ->
-            PausedDownloadInfoData(
-                configId = info.configId,
-                url = info.url,
-                destination = info.destination,
-                headers = info.headers,
-                bytesDownloaded = info.bytesDownloaded,
-                bytesTotal = info.bytesTotal,
-                metadata = info.metadata
-            )
-        }
-        val str = gson.toJson(mapCopy)
+        try {
+            val gson = Gson()
+            val mapCopy = pausedDownloads.mapValues { (_, info) ->
+                PausedDownloadInfoData(
+                    configId = info.configId,
+                    url = info.url,
+                    destination = info.destination,
+                    headers = info.headers,
+                    bytesDownloaded = info.bytesDownloaded,
+                    bytesTotal = info.bytesTotal,
+                    metadata = info.metadata
+                )
+            }
+            val str = gson.toJson(mapCopy)
 
-        sharedPreferences.edit()
-            .putString("$name$KEY_PAUSED_DOWNLOADS", str)
-            .commit() // Use commit() instead of apply() for synchronous save
+            sharedPreferences.edit()
+                .putString("$name$KEY_PAUSED_DOWNLOADS", str)
+                .commit() // Use commit() instead of apply() for synchronous save
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save paused downloads: ${e.message}")
+            e.printStackTrace()
+        }
     }
 
     /**
      * Load paused downloads map.
      */
     fun loadPausedDownloads(): MutableMap<String, Downloader.PausedDownloadInfo> {
-        val str = sharedPreferences.getString("$name$KEY_PAUSED_DOWNLOADS", null)
+        try {
+            val str = sharedPreferences.getString("$name$KEY_PAUSED_DOWNLOADS", null)
 
-        if (str != null && str.isNotEmpty()) {
-            val gson = Gson()
-            val mapType = object : TypeToken<Map<String, PausedDownloadInfoData>>() {}.type
-            val dataMap: Map<String, PausedDownloadInfoData> = gson.fromJson(str, mapType)
-            return dataMap.mapValues { (_, data) ->
-                Downloader.PausedDownloadInfo(
-                    configId = data.configId,
-                    url = data.url,
-                    destination = data.destination,
-                    headers = data.headers,
-                    bytesDownloaded = data.bytesDownloaded,
-                    bytesTotal = data.bytesTotal,
-                    metadata = data.metadata
-                )
-            }.toMutableMap()
+            if (str != null && str.isNotEmpty()) {
+                val gson = Gson()
+                val mapType = object : TypeToken<Map<String, PausedDownloadInfoData>>() {}.type
+                val dataMap: Map<String, PausedDownloadInfoData> = gson.fromJson(str, mapType)
+                return dataMap.mapValues { (_, data) ->
+                    Downloader.PausedDownloadInfo(
+                        configId = data.configId,
+                        url = data.url,
+                        destination = data.destination,
+                        headers = data.headers,
+                        bytesDownloaded = data.bytesDownloaded,
+                        bytesTotal = data.bytesTotal,
+                        metadata = data.metadata
+                    )
+                }.toMutableMap()
+            }
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to load paused downloads: ${e.message}")
+            e.printStackTrace()
         }
         return mutableMapOf()
     }
@@ -159,9 +199,13 @@ class StorageManager(context: Context, private val name: String) {
      * Remove a paused download by config ID.
      */
     fun removePausedDownload(configId: String) {
-        val paused = loadPausedDownloads()
-        if (paused.remove(configId) != null) {
-            savePausedDownloads(paused)
+        try {
+            val paused = loadPausedDownloads()
+            if (paused.remove(configId) != null) {
+                savePausedDownloads(paused)
+            }
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to remove paused download: ${e.message}")
         }
     }
 
@@ -173,46 +217,54 @@ class StorageManager(context: Context, private val name: String) {
      * the live pause/resume bookkeeping.
      */
     fun saveActiveDownloads(activeDownloads: Map<String, Downloader.PausedDownloadInfo>) {
-        val gson = Gson()
-        val mapCopy = activeDownloads.mapValues { (_, info) ->
-            PausedDownloadInfoData(
-                configId = info.configId,
-                url = info.url,
-                destination = info.destination,
-                headers = info.headers,
-                bytesDownloaded = info.bytesDownloaded,
-                bytesTotal = info.bytesTotal,
-                metadata = info.metadata
-            )
-        }
-        val str = gson.toJson(mapCopy)
+        try {
+            val gson = Gson()
+            val mapCopy = activeDownloads.mapValues { (_, info) ->
+                PausedDownloadInfoData(
+                    configId = info.configId,
+                    url = info.url,
+                    destination = info.destination,
+                    headers = info.headers,
+                    bytesDownloaded = info.bytesDownloaded,
+                    bytesTotal = info.bytesTotal,
+                    metadata = info.metadata
+                )
+            }
+            val str = gson.toJson(mapCopy)
 
-        sharedPreferences.edit()
-            .putString("$name$KEY_ACTIVE_DOWNLOADS", str)
-            .commit()
+            sharedPreferences.edit()
+                .putString("$name$KEY_ACTIVE_DOWNLOADS", str)
+                .commit()
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save active downloads: ${e.message}")
+        }
     }
 
     /**
      * Load the in-progress resumable download recovery snapshots.
      */
     fun loadActiveDownloads(): MutableMap<String, Downloader.PausedDownloadInfo> {
-        val str = sharedPreferences.getString("$name$KEY_ACTIVE_DOWNLOADS", null)
+        try {
+            val str = sharedPreferences.getString("$name$KEY_ACTIVE_DOWNLOADS", null)
 
-        if (str != null && str.isNotEmpty()) {
-            val gson = Gson()
-            val mapType = object : TypeToken<Map<String, PausedDownloadInfoData>>() {}.type
-            val dataMap: Map<String, PausedDownloadInfoData> = gson.fromJson(str, mapType)
-            return dataMap.mapValues { (_, data) ->
-                Downloader.PausedDownloadInfo(
-                    configId = data.configId,
-                    url = data.url,
-                    destination = data.destination,
-                    headers = data.headers,
-                    bytesDownloaded = data.bytesDownloaded,
-                    bytesTotal = data.bytesTotal,
-                    metadata = data.metadata
-                )
-            }.toMutableMap()
+            if (str != null && str.isNotEmpty()) {
+                val gson = Gson()
+                val mapType = object : TypeToken<Map<String, PausedDownloadInfoData>>() {}.type
+                val dataMap: Map<String, PausedDownloadInfoData> = gson.fromJson(str, mapType)
+                return dataMap.mapValues { (_, data) ->
+                    Downloader.PausedDownloadInfo(
+                        configId = data.configId,
+                        url = data.url,
+                        destination = data.destination,
+                        headers = data.headers,
+                        bytesDownloaded = data.bytesDownloaded,
+                        bytesTotal = data.bytesTotal,
+                        metadata = data.metadata
+                    )
+                }.toMutableMap()
+            }
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to load active downloads: ${e.message}")
         }
         return mutableMapOf()
     }
@@ -247,26 +299,34 @@ class StorageManager(context: Context, private val name: String) {
      * Save upload configs map.
      */
     fun saveUploadConfigs(uploadConfigs: Map<String, RNBGDUploadTaskConfig>) {
-        val gson = Gson()
-        // Create a defensive copy to prevent ConcurrentModificationException
-        val mapCopy = HashMap(uploadConfigs)
-        val str = gson.toJson(mapCopy)
+        try {
+            val gson = Gson()
+            // Create a defensive copy to prevent ConcurrentModificationException
+            val mapCopy = HashMap(uploadConfigs)
+            val str = gson.toJson(mapCopy)
 
-        sharedPreferences.edit()
-            .putString("$name$KEY_UPLOAD_CONFIGS", str)
-            .apply()
+            sharedPreferences.edit()
+                .putString("$name$KEY_UPLOAD_CONFIGS", str)
+                .apply()
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save upload configs: ${e.message}")
+        }
     }
 
     /**
      * Load upload configs map.
      */
     fun loadUploadConfigs(): MutableMap<String, RNBGDUploadTaskConfig> {
-        val str = sharedPreferences.getString("$name$KEY_UPLOAD_CONFIGS", null)
+        try {
+            val str = sharedPreferences.getString("$name$KEY_UPLOAD_CONFIGS", null)
 
-        if (str != null) {
-            val gson = Gson()
-            val mapType = object : TypeToken<Map<String, RNBGDUploadTaskConfig>>() {}.type
-            return gson.fromJson(str, mapType)
+            if (str != null) {
+                val gson = Gson()
+                val mapType = object : TypeToken<Map<String, RNBGDUploadTaskConfig>>() {}.type
+                return gson.fromJson(str, mapType)
+            }
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to load upload configs: ${e.message}")
         }
         return mutableMapOf()
     }
@@ -275,9 +335,13 @@ class StorageManager(context: Context, private val name: String) {
      * Remove an upload config by ID.
      */
     fun removeUploadConfig(configId: String) {
-        val configs = loadUploadConfigs()
-        if (configs.remove(configId) != null) {
-            saveUploadConfigs(configs)
+        try {
+            val configs = loadUploadConfigs()
+            if (configs.remove(configId) != null) {
+                saveUploadConfigs(configs)
+            }
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to remove upload config: ${e.message}")
         }
     }
 }

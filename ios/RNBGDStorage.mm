@@ -1,5 +1,4 @@
 #import "RNBGDStorage.h"
-#import <math.h>
 
 @implementation RNBGDStorage {
     NSUserDefaults *_defaults;
@@ -31,9 +30,7 @@
 }
 
 - (float)getFloatForKey:(NSString *)key {
-    if ([_defaults objectForKey:key] == nil) {
-        return NAN;
-    }
+    // Matches MMKV's getFloatForKey: (no default): returns 0 for an unset key.
     return [_defaults floatForKey:key];
 }
 

@@ -12,7 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSData *)getDataForKey:(NSString *)key;
 - (void)setData:(NSData *)data forKey:(NSString *)key;
 
-// Returns NAN if the key has never been set (matches MMKV's prior behavior).
+// Returns 0 if the key has never been set (matches MMKV's prior behavior).
 - (float)getFloatForKey:(NSString *)key;
 - (void)setFloat:(float)value forKey:(NSString *)key;
 
