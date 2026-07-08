@@ -8,11 +8,10 @@ import com.eko.RNBGDTaskConfig
 import com.eko.RNBGDUploadTaskConfig
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
-import com.tencent.mmkv.MMKV
 
 /**
  * Manages persistent storage for download and upload configurations.
- * Uses MMKV when available, falls back to SharedPreferences.
+ * Backed by SharedPreferences.
  */
 class StorageManager(context: Context, private val name: String) {
 
@@ -26,36 +25,7 @@ class StorageManager(context: Context, private val name: String) {
         private const val KEY_PROGRESS_MIN_BYTES = "_progressMinBytes"
     }
 
-    private var mmkv: MMKV? = null
-    private val sharedPreferences: SharedPreferences
-    private val isMMKVAvailable: Boolean
-
-    init {
-        // Initialize SharedPreferences as fallback
-        sharedPreferences = context.getSharedPreferences("${name}_prefs", Context.MODE_PRIVATE)
-
-        // Try to initialize MMKV with comprehensive error handling
-        var mmkvAvailable = false
-        try {
-            MMKV.initialize(context)
-            mmkv = MMKV.mmkvWithID(name)
-            mmkvAvailable = true
-            RNBackgroundDownloaderModuleImpl.logD(TAG, "MMKV initialized successfully")
-        } catch (e: UnsatisfiedLinkError) {
-            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to initialize MMKV (libmmkv.so not found): ${e.message}")
-            RNBackgroundDownloaderModuleImpl.logW(TAG, "This may be due to unsupported architecture (x86/ARMv7). Using SharedPreferences fallback.")
-            mmkv = null
-        } catch (e: NoClassDefFoundError) {
-            RNBackgroundDownloaderModuleImpl.logE(TAG, "MMKV classes not found: ${e.message}")
-            RNBackgroundDownloaderModuleImpl.logW(TAG, "MMKV library not available on this architecture. Using SharedPreferences fallback.")
-            mmkv = null
-        } catch (e: Exception) {
-            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to initialize MMKV: ${e.message}")
-            RNBackgroundDownloaderModuleImpl.logW(TAG, "Using SharedPreferences fallback for persistence.")
-            mmkv = null
-        }
-        isMMKVAvailable = mmkvAvailable
-    }
+    private val sharedPreferences: SharedPreferences = context.getSharedPreferences("${name}_prefs", Context.MODE_PRIVATE)
 
     /**
      * Save download ID to config mapping.
@@ -67,13 +37,9 @@ class StorageManager(context: Context, private val name: String) {
             val mapCopy = HashMap(downloadIdToConfig)
             val str = gson.toJson(mapCopy)
 
-            if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.encode("$name$KEY_DOWNLOAD_ID_TO_CONFIG", str)
-            } else {
-                sharedPreferences.edit()
-                    .putString("$name$KEY_DOWNLOAD_ID_TO_CONFIG", str)
-                    .commit() // Use commit() for synchronous save
-            }
+            sharedPreferences.edit()
+                .putString("$name$KEY_DOWNLOAD_ID_TO_CONFIG", str)
+                .commit() // Use commit() for synchronous save
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save download config: ${e.message}")
             e.printStackTrace()
@@ -85,11 +51,7 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun loadDownloadIdToConfigMap(): MutableMap<Long, RNBGDTaskConfig> {
         try {
-            val str = if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.decodeString("$name$KEY_DOWNLOAD_ID_TO_CONFIG")
-            } else {
-                sharedPreferences.getString("$name$KEY_DOWNLOAD_ID_TO_CONFIG", null)
-            }
+            val str = sharedPreferences.getString("$name$KEY_DOWNLOAD_ID_TO_CONFIG", null)
 
             if (str != null && str.isNotEmpty()) {
                 val gson = Gson()
@@ -108,15 +70,10 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun saveProgressConfig(progressInterval: Long, progressMinBytes: Long) {
         try {
-            if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.encode("$name$KEY_PROGRESS_INTERVAL", progressInterval.toInt())
-                mmkv!!.encode("$name$KEY_PROGRESS_MIN_BYTES", progressMinBytes)
-            } else {
-                sharedPreferences.edit()
-                    .putInt("$name$KEY_PROGRESS_INTERVAL", progressInterval.toInt())
-                    .putLong("$name$KEY_PROGRESS_MIN_BYTES", progressMinBytes)
-                    .apply()
-            }
+            sharedPreferences.edit()
+                .putInt("$name$KEY_PROGRESS_INTERVAL", progressInterval.toInt())
+                .putLong("$name$KEY_PROGRESS_MIN_BYTES", progressMinBytes)
+                .apply()
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save config: ${e.message}")
         }
@@ -128,22 +85,11 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun loadProgressConfig(): Pair<Long, Long> {
         try {
-            val interval: Long
-            val minBytes: Long
+            val progressIntervalScope = sharedPreferences.getInt("$name$KEY_PROGRESS_INTERVAL", 0)
+            val interval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else 0L
 
-            if (isMMKVAvailable && mmkv != null) {
-                val progressIntervalScope = mmkv!!.decodeInt("$name$KEY_PROGRESS_INTERVAL")
-                interval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else 0L
-
-                val progressMinBytesScope = mmkv!!.decodeLong("$name$KEY_PROGRESS_MIN_BYTES")
-                minBytes = if (progressMinBytesScope > 0) progressMinBytesScope else 0L
-            } else {
-                val progressIntervalScope = sharedPreferences.getInt("$name$KEY_PROGRESS_INTERVAL", 0)
-                interval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else 0L
-
-                val progressMinBytesScope = sharedPreferences.getLong("$name$KEY_PROGRESS_MIN_BYTES", 0)
-                minBytes = if (progressMinBytesScope > 0) progressMinBytesScope else 0L
-            }
+            val progressMinBytesScope = sharedPreferences.getLong("$name$KEY_PROGRESS_MIN_BYTES", 0)
+            val minBytes = if (progressMinBytesScope > 0) progressMinBytesScope else 0L
 
             return Pair(interval, minBytes)
         } catch (e: Exception) {
@@ -157,13 +103,9 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun saveBooleanSync(key: String, value: Boolean) {
         try {
-            if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.encode("$name$key", value)
-            } else {
-                sharedPreferences.edit()
-                    .putBoolean("$name$key", value)
-                    .apply()
-            }
+            sharedPreferences.edit()
+                .putBoolean("$name$key", value)
+                .apply()
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save boolean $key: ${e.message}")
         }
@@ -174,11 +116,7 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun getBooleanSync(key: String, defaultValue: Boolean): Boolean {
         return try {
-            if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.decodeBool("$name$key", defaultValue)
-            } else {
-                sharedPreferences.getBoolean("$name$key", defaultValue)
-            }
+            sharedPreferences.getBoolean("$name$key", defaultValue)
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to get boolean $key: ${e.message}")
             defaultValue
@@ -205,7 +143,6 @@ class StorageManager(context: Context, private val name: String) {
     fun savePausedDownloads(pausedDownloads: Map<String, Downloader.PausedDownloadInfo>) {
         try {
             val gson = Gson()
-            // Convert to serializable data class
             val mapCopy = pausedDownloads.mapValues { (_, info) ->
                 PausedDownloadInfoData(
                     configId = info.configId,
@@ -219,13 +156,9 @@ class StorageManager(context: Context, private val name: String) {
             }
             val str = gson.toJson(mapCopy)
 
-            if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.encode("$name$KEY_PAUSED_DOWNLOADS", str)
-            } else {
-                sharedPreferences.edit()
-                    .putString("$name$KEY_PAUSED_DOWNLOADS", str)
-                    .commit() // Use commit() instead of apply() for synchronous save
-            }
+            sharedPreferences.edit()
+                .putString("$name$KEY_PAUSED_DOWNLOADS", str)
+                .commit() // Use commit() instead of apply() for synchronous save
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save paused downloads: ${e.message}")
             e.printStackTrace()
@@ -237,17 +170,12 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun loadPausedDownloads(): MutableMap<String, Downloader.PausedDownloadInfo> {
         try {
-            val str = if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.decodeString("$name$KEY_PAUSED_DOWNLOADS")
-            } else {
-                sharedPreferences.getString("$name$KEY_PAUSED_DOWNLOADS", null)
-            }
+            val str = sharedPreferences.getString("$name$KEY_PAUSED_DOWNLOADS", null)
 
             if (str != null && str.isNotEmpty()) {
                 val gson = Gson()
                 val mapType = object : TypeToken<Map<String, PausedDownloadInfoData>>() {}.type
                 val dataMap: Map<String, PausedDownloadInfoData> = gson.fromJson(str, mapType)
-                // Convert back to PausedDownloadInfo
                 return dataMap.mapValues { (_, data) ->
                     Downloader.PausedDownloadInfo(
                         configId = data.configId,
@@ -304,13 +232,9 @@ class StorageManager(context: Context, private val name: String) {
             }
             val str = gson.toJson(mapCopy)
 
-            if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.encode("$name$KEY_ACTIVE_DOWNLOADS", str)
-            } else {
-                sharedPreferences.edit()
-                    .putString("$name$KEY_ACTIVE_DOWNLOADS", str)
-                    .commit()
-            }
+            sharedPreferences.edit()
+                .putString("$name$KEY_ACTIVE_DOWNLOADS", str)
+                .commit()
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save active downloads: ${e.message}")
         }
@@ -321,11 +245,7 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun loadActiveDownloads(): MutableMap<String, Downloader.PausedDownloadInfo> {
         try {
-            val str = if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.decodeString("$name$KEY_ACTIVE_DOWNLOADS")
-            } else {
-                sharedPreferences.getString("$name$KEY_ACTIVE_DOWNLOADS", null)
-            }
+            val str = sharedPreferences.getString("$name$KEY_ACTIVE_DOWNLOADS", null)
 
             if (str != null && str.isNotEmpty()) {
                 val gson = Gson()
@@ -385,13 +305,9 @@ class StorageManager(context: Context, private val name: String) {
             val mapCopy = HashMap(uploadConfigs)
             val str = gson.toJson(mapCopy)
 
-            if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.encode("$name$KEY_UPLOAD_CONFIGS", str)
-            } else {
-                sharedPreferences.edit()
-                    .putString("$name$KEY_UPLOAD_CONFIGS", str)
-                    .apply()
-            }
+            sharedPreferences.edit()
+                .putString("$name$KEY_UPLOAD_CONFIGS", str)
+                .apply()
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save upload configs: ${e.message}")
         }
@@ -402,11 +318,7 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun loadUploadConfigs(): MutableMap<String, RNBGDUploadTaskConfig> {
         try {
-            val str = if (isMMKVAvailable && mmkv != null) {
-                mmkv!!.decodeString("$name$KEY_UPLOAD_CONFIGS")
-            } else {
-                sharedPreferences.getString("$name$KEY_UPLOAD_CONFIGS", null)
-            }
+            val str = sharedPreferences.getString("$name$KEY_UPLOAD_CONFIGS", null)
 
             if (str != null) {
                 val gson = Gson()

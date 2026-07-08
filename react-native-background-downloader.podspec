@@ -13,21 +13,11 @@ Pod::Spec.new do |s|
   s.license      = package['license']
   s.platform     = :ios, '15.1'
   s.author       = package['author']
-  s.source       = { git: 'https://github.com/kesha-antonov/react-native-background-downloader.git', tag: 'main' }
+  s.source       = { git: 'https://github.com/fivecar/react-native-background-downloader.git', tag: 'main' }
 
   s.source_files = 'ios/**/*.{h,m,mm,swift}'
   # React Native Core dependency
   install_modules_dependencies(s)
-
-  # MMKV is used for persistent download state storage on iOS
-  # Using MMKV (Objective-C wrapper) which depends on MMKVCore.
-  # We only use MMKV's basic key/value APIs (initializeMMKV:, mmkvWithID:,
-  # getDataForKey:/setData:forKey:, typed getters/setters) which have been stable
-  # since MMKV 1.x, so we require only that minimum. CocoaPods is still free to
-  # resolve a newer MMKV when another pod (e.g. react-native-mmkv, which pins an
-  # exact MMKVCore) requires one - we just don't impose our own higher floor.
-  # See https://github.com/kesha-antonov/react-native-background-downloader/issues/162
-  s.dependency 'MMKV', '>= 1.2.0'
 
   # Enable codegen for new architecture
   if ENV['RCT_NEW_ARCH_ENABLED'] == '1'

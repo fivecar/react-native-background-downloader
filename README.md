@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <a href="https://badge.fury.io/js/@kesha-antonov%2Freact-native-background-downloader"><img src="https://badge.fury.io/js/@kesha-antonov%2Freact-native-background-downloader.svg" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/@kesha-antonov/react-native-background-downloader"><img src="https://img.shields.io/npm/dm/@kesha-antonov/react-native-background-downloader.svg" alt="npm downloads"></a>
-  <a href="https://npm-stat.com/charts.html?package=%40kesha-antonov%2Freact-native-background-downloader&from=2015-01-01"><img src="https://img.shields.io/badge/total%20downloads-1.07M-blue.svg" alt="total npm downloads"></a>
-  <a href="https://www.npmjs.com/package/@kesha-antonov/react-native-background-downloader"><img src="https://img.shields.io/npm/dt/@kesha-antonov/react-native-background-downloader.svg?label=18-months%20downloads" alt="npm downloads (last 18 months)"></a>
-  <a href="https://github.com/kesha-antonov/react-native-background-downloader/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="license"></a>
+  <a href="https://badge.fury.io/js/@fivecar%2Freact-native-background-downloader"><img src="https://badge.fury.io/js/@fivecar%2Freact-native-background-downloader.svg" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/@fivecar/react-native-background-downloader"><img src="https://img.shields.io/npm/dm/@fivecar/react-native-background-downloader.svg" alt="npm downloads"></a>
+  <a href="https://npm-stat.com/charts.html?package=%40fivecar%2Freact-native-background-downloader&from=2015-01-01"><img src="https://img.shields.io/badge/total%20downloads-1.07M-blue.svg" alt="total npm downloads"></a>
+  <a href="https://www.npmjs.com/package/@fivecar/react-native-background-downloader"><img src="https://img.shields.io/npm/dt/@fivecar/react-native-background-downloader.svg?label=18-months%20downloads" alt="npm downloads (last 18 months)"></a>
+  <a href="https://github.com/fivecar/react-native-background-downloader/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="license"></a>
   <img src="https://img.shields.io/badge/platforms-iOS%20%7C%20Android-lightgrey.svg" alt="platforms">
   <img src="https://img.shields.io/badge/TypeScript-supported-blue.svg" alt="TypeScript">
   <img src="https://img.shields.io/badge/Expo-compatible-000020.svg" alt="Expo compatible">
@@ -40,11 +40,11 @@
 
 **The Solution:** Both iOS and Android provide system-level APIs for background file transfers:
 - **iOS:** [`NSURLSession`](https://developer.apple.com/documentation/foundation/url_loading_system/downloading_files_in_the_background) - handles downloads in a separate process, continuing even after your app is terminated by the OS. Note: if the user explicitly force-kills the app via the App Switcher, iOS cancels all background tasks — this is an iOS system limitation that cannot be overridden
-- **Android:** A combination of [`DownloadManager`](https://developer.android.com/reference/android/app/DownloadManager) for system-managed downloads, [Foreground Services](https://developer.android.com/develop/background-work/services/foreground-services) for pause/resume support, and [MMKV](https://github.com/Tencent/MMKV) for persistent state storage
+- **Android:** A combination of [`DownloadManager`](https://developer.android.com/reference/android/app/DownloadManager) for system-managed downloads, [Foreground Services](https://developer.android.com/develop/background-work/services/foreground-services) for pause/resume support, and `SharedPreferences` for persistent state storage
 
 **The Challenge:** These APIs are powerful but complex. Downloads run in a separate process, so your app might restart from scratch while downloads are still in progress. Keeping your UI in sync with background downloads requires careful state management.
 
-**This Library:** `@kesha-antonov/react-native-background-downloader` wraps these native APIs in a simple, unified JavaScript interface. Start a download, close your app, reopen it hours later, and seamlessly reconnect to your ongoing downloads with a single function call.
+**This Library:** `@fivecar/react-native-background-downloader` wraps these native APIs in a simple, unified JavaScript interface. Start a download, close your app, reopen it hours later, and seamlessly reconnect to your ongoing downloads with a single function call.
 
 ## 📖 Table of Contents
 
@@ -55,7 +55,6 @@
 - [📦 Installation](#-installation)
   - [Expo Projects](#expo-projects)
   - [Bare React Native Projects](#bare-react-native-projects)
-    - [MMKV version comparison](#mmkv-version-comparison)
 - [🚀 Usage](#-usage)
   - [Downloading a file](#downloading-a-file)
   - [Re-Attaching to background tasks](#re-attaching-to-background-tasks)
@@ -92,7 +91,7 @@
 **Step 1:** Install the package
 
 ```bash
-npx expo install @kesha-antonov/react-native-background-downloader
+npx expo install @fivecar/react-native-background-downloader
 ```
 
 **Step 2:** Add the config plugin to your `app.json` or `app.config.js`:
@@ -101,35 +100,11 @@ npx expo install @kesha-antonov/react-native-background-downloader
 {
   "expo": {
     "plugins": [
-      "@kesha-antonov/react-native-background-downloader"
+      "@fivecar/react-native-background-downloader"
     ]
   }
 }
 ```
-
-<details>
-<summary><strong>Plugin Options (optional)</strong></summary>
-
-```js
-// app.config.js
-export default {
-  expo: {
-    plugins: [
-      ["@kesha-antonov/react-native-background-downloader", {
-        mmkvVersion: "1.3.16",  // Customize MMKV version on Android
-        skipMmkvDependency: true  // Skip if you want to add MMKV manually
-      }]
-    ]
-  }
-}
-```
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `mmkvVersion` | string | `'1.3.16'` | The version of [MMKV](https://github.com/Tencent/MMKV/releases) to use on Android. See [MMKV version comparison](#mmkv-version-comparison) for details. |
-| `skipMmkvDependency` | boolean | `false` | Skip adding MMKV dependency. Set to `true` if you're using [react-native-mmkv](https://github.com/mrousavy/react-native-mmkv) to avoid duplicate class errors. The plugin auto-detects `react-native-mmkv` but you can use this option to explicitly skip. See [MMKV version comparison](#mmkv-version-comparison). |
-
-</details>
 
 **Step 3:** Rebuild your app
 
@@ -140,7 +115,6 @@ npx expo run:ios   # or npx expo run:android
 
 The plugin automatically handles:
 - **iOS:** Adding the required `handleEventsForBackgroundURLSession` method to AppDelegate
-- **Android:** Adding the required MMKV dependency
 
 ---
 
@@ -150,12 +124,12 @@ The plugin automatically handles:
 
 **yarn:**
 ```bash
-yarn add @kesha-antonov/react-native-background-downloader
+yarn add @fivecar/react-native-background-downloader
 ```
 
 **npm:**
 ```bash
-npm install @kesha-antonov/react-native-background-downloader
+npm install @fivecar/react-native-background-downloader
 ```
 
 **Step 2:** Install iOS pods
@@ -211,43 +185,13 @@ In your `AppDelegate.m`:
 
 </details>
 
-**Step 4:** Configure Android MMKV dependency
-
-Add MMKV to your `android/app/build.gradle`:
-
-```gradle
-dependencies {
-    implementation 'com.tencent:mmkv-shared:1.3.16'
-}
-```
-
-> **Note:** If you're already using [react-native-mmkv](https://github.com/mrousavy/react-native-mmkv) in your project, skip this step — it already includes MMKV. Note that `react-native-mmkv` v4.x uses [Margelo's fork of MMKV](https://github.com/margelo/MMKV) (`io.github.zhongwuzw:mmkv`) which re-adds armeabi-v7a (32-bit ARM) support that was dropped in the official MMKV 2.x release.
-
-> **⚠️ armeabi-v7a (32-bit ARM) users:** MMKV 2.x dropped 32-bit ABI support (since v2.0.0). If you need armeabi-v7a support and get a CMake error like `No compatible library found for //mmkv/mmkv`, use the MMKV 1.3.x LTS series instead — it supports both armeabi-v7a **and** 16KB page sizes (since v1.3.14):
-> ```gradle
-> dependencies {
->     implementation 'com.tencent:mmkv-shared:1.3.16'
-> }
-> ```
-
-#### MMKV version comparison
-
-| Dependency | armeabi-v7a (32-bit) | arm64-v8a | 16KB page size | Recommended for |
-|---|:---:|:---:|:---:|---|
-| `com.tencent:mmkv-shared:1.3.16` (**default**) | ✅ | ✅ | ✅ (since 1.3.14) | Most apps — broadest device coverage |
-| `com.tencent:mmkv-shared:2.x` | ❌ | ✅ | ✅ | 64-bit only apps (no legacy devices) |
-| `io.github.zhongwuzw:mmkv:2.3.0` ([Margelo fork](https://github.com/margelo/MMKV)) | ✅ | ✅ | ✅ | Used automatically by `react-native-mmkv` v4.x — skip manual dependency |
-| `react-native-mmkv` (already in project) | ✅ | ✅ | ✅ | If you already use `react-native-mmkv` — skip Step 4 entirely |
-
-**TL;DR:** Use the default `1.3.16`. If you already have `react-native-mmkv` in your project, skip Step 4.
-
 ## 🚀 Usage
 
 ### Downloading a file
 
 ```javascript
 import { Platform } from 'react-native'
-import { createDownloadTask, completeHandler, directories } from '@kesha-antonov/react-native-background-downloader'
+import { createDownloadTask, completeHandler, directories } from '@fivecar/react-native-background-downloader'
 
 const jobId = 'file123'
 
@@ -297,7 +241,7 @@ When the OS terminates your app to free memory, background transfers keep runnin
 **Downloads:**
 
 ```javascript
-import { getExistingDownloadTasks } from '@kesha-antonov/react-native-background-downloader'
+import { getExistingDownloadTasks } from '@fivecar/react-native-background-downloader'
 
 const lostTasks = await getExistingDownloadTasks()
 
@@ -317,7 +261,7 @@ for (const task of lostTasks) {
 **Uploads:**
 
 ```javascript
-import { getExistingUploadTasks } from '@kesha-antonov/react-native-background-downloader'
+import { getExistingUploadTasks } from '@fivecar/react-native-background-downloader'
 
 const lostUploads = await getExistingUploadTasks()
 
@@ -339,7 +283,7 @@ for (const task of lostUploads) {
 
 ```javascript
 import { Platform } from 'react-native'
-import { createUploadTask, completeHandler, directories } from '@kesha-antonov/react-native-background-downloader'
+import { createUploadTask, completeHandler, directories } from '@fivecar/react-native-background-downloader'
 
 const jobId = 'upload123'
 
@@ -393,7 +337,7 @@ await task.stop()
 If your download uses authentication tokens that expire, you can update the headers of a paused download before resuming it. This is useful when auth tokens refresh while a download is paused:
 
 ```javascript
-import { getExistingDownloadTasks } from '@kesha-antonov/react-native-background-downloader'
+import { getExistingDownloadTasks } from '@fivecar/react-native-background-downloader'
 
 // Get paused downloads
 const tasks = await getExistingDownloadTasks()
@@ -433,7 +377,7 @@ If you need to send custom headers with your download request, you can do in it 
 
 1) Globally using `setConfig()`:
 ```javascript
-import { setConfig } from '@kesha-antonov/react-native-background-downloader'
+import { setConfig } from '@fivecar/react-native-background-downloader'
 
 setConfig({
   headers: {
@@ -445,7 +389,7 @@ This way, all downloads with have the given headers.
 
 2) Per download by passing a headers object in the options of `createDownloadTask()`:
 ```javascript
-import { createDownloadTask, directories } from '@kesha-antonov/react-native-background-downloader'
+import { createDownloadTask, directories } from '@fivecar/react-native-background-downloader'
 
 const task = createDownloadTask({
   id: 'file123',
@@ -480,7 +424,7 @@ You can configure global settings for download behavior using `setConfig()`:
 Control how many simultaneous downloads can occur per host. This is useful for managing bandwidth and server load.
 
 ```javascript
-import { setConfig } from '@kesha-antonov/react-native-background-downloader'
+import { setConfig } from '@fivecar/react-native-background-downloader'
 
 // Set maximum parallel downloads to 8 (default is 4)
 setConfig({
@@ -495,7 +439,7 @@ setConfig({
 Control whether downloads are allowed over cellular (metered) networks:
 
 ```javascript
-import { setConfig } from '@kesha-antonov/react-native-background-downloader'
+import { setConfig } from '@fivecar/react-native-background-downloader'
 
 // Only allow downloads over WiFi (disable cellular data)
 setConfig({
@@ -533,7 +477,7 @@ On iOS, files protected with `NSFileProtectionComplete` cannot be written while 
 You usually don't need to change this. If your app has stricter security requirements you can raise the protection level globally or per task (iOS only - ignored on Android):
 
 ```javascript
-import { setConfig, createDownloadTask, directories } from '@kesha-antonov/react-native-background-downloader'
+import { setConfig, createDownloadTask, directories } from '@fivecar/react-native-background-downloader'
 
 // Global default for all downloads
 setConfig({
@@ -564,7 +508,7 @@ const task = createDownloadTask({
 The library includes verbose debug logging that can help diagnose download issues. Logging is disabled by default but can be enabled at runtime using `setConfig()`. **Logging works in both debug and production/release builds.**
 
 ```javascript
-import { setConfig } from '@kesha-antonov/react-native-background-downloader'
+import { setConfig } from '@fivecar/react-native-background-downloader'
 
 // Option 1: Enable native console logging (logs appear in Xcode/Android Studio console)
 setConfig({
@@ -620,7 +564,7 @@ To handle this, you can use the `maxRedirects` option to pre-resolve redirects b
 
 ```javascript
 import { Platform } from 'react-native'
-import { createDownloadTask, directories } from '@kesha-antonov/react-native-background-downloader'
+import { createDownloadTask, directories } from '@fivecar/react-native-background-downloader'
 
 // Example: Podcast URL with multiple redirects
 const task = createDownloadTask({
@@ -665,7 +609,7 @@ On Android 14+ (API 34), downloads use User-Initiated Data Transfer (UIDT) jobs 
 **Basic configuration:**
 
 ```javascript
-import { setConfig } from '@kesha-antonov/react-native-background-downloader'
+import { setConfig } from '@fivecar/react-native-background-downloader'
 
 // Enable notifications and notification grouping with custom texts
 setConfig({
@@ -700,7 +644,7 @@ When downloading many files (e.g., thousands of photos), you can use the `mode` 
 | `'summaryOnly'` | Shows only ONE notification with real-time aggregate progress (e.g., "45% - 5 files"). Individual UIDT notifications are collapsed into an invisible group. Ideal for bulk downloads |
 
 ```javascript
-import { setConfig } from '@kesha-antonov/react-native-background-downloader'
+import { setConfig } from '@fivecar/react-native-background-downloader'
 
 // For bulk downloads (e.g., syncing thousands of photos)
 // Use 'summaryOnly' mode to show only ONE notification with aggregate progress
@@ -720,7 +664,7 @@ setConfig({
 **Example: Batch downloading multiple files with grouped notifications:**
 
 ```javascript
-import { setConfig, createDownloadTask, directories } from '@kesha-antonov/react-native-background-downloader'
+import { setConfig, createDownloadTask, directories } from '@fivecar/react-native-background-downloader'
 
 // Configure for bulk downloads with single summary notification
 setConfig({
@@ -778,7 +722,7 @@ for (const photo of photos) {
 When notification grouping is enabled, you can group related downloads (e.g., by album, playlist, podcast) by passing `groupId` and `groupName` in the task `metadata`:
 
 ```javascript
-import { createDownloadTask, directories } from '@kesha-antonov/react-native-background-downloader'
+import { createDownloadTask, directories } from '@fivecar/react-native-background-downloader'
 
 // Download album songs - they will be grouped under one notification
 const task = createDownloadTask({
@@ -853,7 +797,7 @@ import {
   getExistingUploadTasks,
   completeHandler,
   directories
-} from '@kesha-antonov/react-native-background-downloader'
+} from '@fivecar/react-native-background-downloader'
 ```
 
 | Function | Description |
@@ -872,7 +816,7 @@ For detailed platform-specific information, see **[Platform Notes](./docs/PLATFO
 
 Key points:
 - **iOS**: Uses `NSURLSession` for true background downloads
-- **Android**: Uses `DownloadManager` + Foreground Services + MMKV
+- **Android**: Uses `DownloadManager` + Foreground Services + SharedPreferences
 - **Pause/Resume**: Works on both platforms (Android requires server Range header support)
 
 ## ❓ Troubleshooting
@@ -884,20 +828,6 @@ This can happen with slow-responding servers. The library automatically adds kee
 - Increase timeout by setting custom headers
 - Check if the server supports the download URL
 - Enable debug logs to see what's happening: `setConfig({ isLogsEnabled: true })`
-</details>
-
-<details>
-<summary><strong>Duplicate class errors with react-native-mmkv (Android)</strong></summary>
-
-If you're using `react-native-mmkv`, you don't need to add the MMKV dependency manually - it's already included. The library uses `compileOnly` to avoid conflicts.
-
-`react-native-mmkv` v4.x uses [Margelo's fork of MMKV](https://github.com/margelo/MMKV) (`io.github.zhongwuzw:mmkv`) which re-adds armeabi-v7a (32-bit ARM) support, so you have full ABI coverage including 32-bit devices when using `react-native-mmkv`.
-</details>
-
-<details>
-<summary><strong>EXC_BAD_ACCESS crash on iOS with react-native-mmkv</strong></summary>
-
-This was fixed in v4.4.0. Update to the latest version. If you're not using `react-native-mmkv`, add `pod 'MMKV', '>= 1.0.0'` to your Podfile.
 </details>
 
 <details>
