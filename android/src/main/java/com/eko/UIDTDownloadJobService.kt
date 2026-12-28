@@ -336,9 +336,9 @@ open class UIDTDownloadJobService : JobService() {
                 if (state != null) {
                     val bytesDownloaded = state.bytesDownloaded.get()
                     // Keep in-memory headers so the same-process reschedule works.
-                    UIDTJobRegistry.pendingHeaders[configId] = state.headers
+                    UIDTJobRegistry.pendingHeaders[configId] = state.requestedHeaders
                     // Persist to disk so a fresh process can resume from the right position.
-                    UIDTJobRegistry.saveResumeState(this, configId, state.headers, bytesDownloaded)
+                    UIDTJobRegistry.saveResumeState(this, configId, state.requestedHeaders, bytesDownloaded)
                     RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "onStopJob: saved resume state for $configId at $bytesDownloaded bytes")
                 }
             }
@@ -397,7 +397,7 @@ open class UIDTDownloadJobService : JobService() {
                     if (bytesDownloaded > 0 && now - jobState.lastResumeSaveTime >= RESUME_SAVE_INTERVAL_MS) {
                         jobState.lastResumeSaveTime = now
                         jobState.resumableDownloader.getState(id)?.let { state ->
-                            UIDTJobRegistry.saveResumeState(this@UIDTDownloadJobService, id, state.headers, bytesDownloaded)
+                            UIDTJobRegistry.saveResumeState(this@UIDTDownloadJobService, id, state.requestedHeaders, bytesDownloaded)
                         }
                     }
 

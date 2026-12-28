@@ -652,7 +652,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
           UIDTDownloadJobService.getJobDownloadState(configId)
         else null)
         ?: return
-      val headers = configIdToHeaders[configId] ?: state.headers
+      val headers = configIdToHeaders[configId] ?: state.requestedHeaders
       val metadata = resolveMetadata(configId)
       // Persisted fallback: the UIDT job extras survive process death for jobs the
       // JobScheduler restarted in a fresh process; the download state carries the
@@ -941,7 +941,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
         if (paused && state != null) {
           // Save to persistent storage so we can resume after app restart
-          val headers = configIdToHeaders[configId] ?: state.headers
+          val headers = configIdToHeaders[configId] ?: state.requestedHeaders
 
           downloader.savePausedDownloadState(
             Downloader.PausedDownloadInfo(

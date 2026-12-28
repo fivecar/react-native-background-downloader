@@ -25,7 +25,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      checks: read
     steps:
+      # The Android tests need an emulator, so they aren't run again here
+      - name: Require a green CI on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=CI" \
+            --jq '.check_runs[0].conclusion')
+          test "$conclusion" = success
       - uses: actions/checkout@v7
         with:
           persist-credentials: false

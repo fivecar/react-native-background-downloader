@@ -61,6 +61,17 @@ class DownloaderRecoveryTest {
     }
 
     @Test
+    fun `stopping a finished download before asking for it keeps its file`() {
+        snapshot("complete", fileBytes = 100, bytesTotal = 100)
+        val downloader = Downloader(context, storage)
+
+        downloader.cancelResumable("complete")
+
+        assertTrue(File(tempFolder.root, "complete").exists())
+        assertTrue(downloader.takeFinishedDownloads().isEmpty())
+    }
+
+    @Test
     fun `a download that started over with a larger version isn't taken for finished`() {
         snapshot("larger", fileBytes = 300, bytesTotal = 100)
         val path = File(tempFolder.root, "larger").path

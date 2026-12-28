@@ -436,23 +436,23 @@ setConfig({
 
 #### Cellular/WiFi Restrictions
 
-Control whether downloads are allowed over cellular (metered) networks:
+Control whether downloads are allowed over cellular (metered) networks. This setting works on iOS; on Android, set it per download, see below.
 
 ```javascript
 import { setConfig } from '@fivecar/react-native-background-downloader'
 
-// Only allow downloads over WiFi (disable cellular data)
+// iOS: only allow downloads over WiFi (disable cellular data)
 setConfig({
   allowsCellularAccess: false
 })
 
-// Allow downloads over both WiFi and cellular (default)
+// iOS: allow downloads over both WiFi and cellular (default)
 setConfig({
   allowsCellularAccess: true
 })
 ```
 
-This is a cross-platform setting that works on both iOS and Android:
+What it does:
 - **iOS**: Sets the `allowsCellularAccess` property on the NSURLSession configuration
 - **Android**: Has no effect yet on downloads made with `createDownloadTask()`, which allow metered networks by default. Set `isAllowedOverMetered` per download instead:
 

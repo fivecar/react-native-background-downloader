@@ -56,9 +56,10 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
     val url: String,
     val destination: String,
     val headers: Map<String, String>,
-    // What the app asked for. Saved states use it, as the headers they come with may
-    // hold credentials that the target of a redirect must not get
+    // What the app asked for. This is what gets saved: the target of a redirect may not get
+    // the credentials that the requested URL needs
     val requestedUrl: String = url,
+    val requestedHeaders: Map<String, String> = headers,
     val isPaused: AtomicBoolean = AtomicBoolean(false),
     val isCancelled: AtomicBoolean = AtomicBoolean(false),
     val bytesDownloaded: AtomicLong = AtomicLong(0),
@@ -416,6 +417,12 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
       isCurrent
     }
 
+  /** The file is complete. Returns false if the transfer has been paused, cancelled or replaced. */
+  private fun finish(state: DownloadState, sessionId: Long): Boolean = ifCurrentSession(state, sessionId) {
+    validators.remove(state.destination)
+    activeDownloads.remove(state.id)
+  }
+
   /** The result of a transfer that ends because [ifCurrentSession] said so. */
   private fun endedResult(state: DownloadState): DownloadResult =
     if (state.isCancelled.get()) DownloadResult.Cancelled(state.id) else DownloadResult.SessionInvalidated(state.id)
@@ -672,8 +679,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
           // The download might already be complete
           if (destFile.exists() && state.bytesTotal > 0 && destFile.length() == state.bytesTotal) {
             // File is complete
-            validators.remove(state.destination)
-            activeDownloads.remove(state.id)
+            if (!finish(state, expectedSessionId)) return endedResult(state)
             listener.onComplete(state.id, state.destination, state.bytesTotal, state.bytesTotal)
             return DownloadResult.Success(state.id, state.destination, state.bytesTotal, state.bytesTotal)
           }
@@ -793,8 +799,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
         )
       }
 
-      validators.remove(state.destination)
-      activeDownloads.remove(state.id)
+      if (!finish(state, expectedSessionId)) return endedResult(state)
       listener.onComplete(state.id, state.destination, bytesDownloaded, bytesTotal)
       return DownloadResult.Success(state.id, state.destination, bytesDownloaded, bytesTotal)
 
@@ -882,6 +887,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
       destination = this.destination,
       headers = headers,
       requestedUrl = this.requestedUrl,
+      requestedHeaders = this.requestedHeaders,
       isPaused = this.isPaused,
       isCancelled = this.isCancelled,
       bytesDownloaded = this.bytesDownloaded,

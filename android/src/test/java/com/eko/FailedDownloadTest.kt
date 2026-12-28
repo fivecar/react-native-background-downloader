@@ -49,11 +49,15 @@ class FailedDownloadTest {
         jobScheduler.cancelAll()
     }
 
-    private fun start(id: String, module: RNBackgroundDownloaderModuleImpl = this.module) = module.download(
+    private fun start(
+        id: String,
+        module: RNBackgroundDownloaderModuleImpl = this.module,
+        destination: File = file
+    ) = module.download(
         JavaOnlyMap.of(
             "id", id,
             "url", "https://example.com/file",
-            "destination", file.absolutePath,
+            "destination", destination.absolutePath,
             "metadata", METADATA,
             "progressInterval", 0,
             "isAllowedOverRoaming", true,
@@ -117,7 +121,7 @@ class FailedDownloadTest {
         val snapshot = storage.loadActiveDownloads().getValue("a")
         storage.savePausedDownloads(mapOf("a" to snapshot))
         val reloaded = RNBackgroundDownloaderModuleImpl(BridgeReactContext(context))
-        start("b", reloaded)
+        start("b", reloaded, destination = File(tempFolder.root, "other.bin"))
 
         UIDTJobRegistry.downloadListener!!.onComplete("a", file.path, 1000, 1000)
 

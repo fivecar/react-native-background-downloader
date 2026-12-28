@@ -174,6 +174,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
     // A cancel kept from the notification (CancelDownloadReceiver) belongs to the
     // download this one replaces, and would otherwise report the new one as cancelled
     storageManager?.removeCancelledDownload(configId)
+    finishedDownloads.remove(configId)
     // Remove any stale paused state from a previous download with the same ID
     val pausedInfo = pausedDownloads.remove(configId)
     if (pausedInfo != null) {
@@ -514,8 +515,9 @@ class Downloader(private val context: Context, private val storageManager: com.e
       }
     }
     // A job that waits, e.g. for Wi-Fi, can have a partial file from before
+    val isFinished = finishedDownloads.remove(configId) != null
     storageManager?.loadActiveDownloads()?.get(configId)?.let {
-      if (it.hasBegun) File(it.destination).delete()
+      if (it.hasBegun && !isFinished) File(it.destination).delete()
     }
 
     return downloadService?.cancelDownload(configId) ?: false

@@ -174,7 +174,7 @@ import { setConfig } from '@fivecar/react-native-background-downloader'
 // Configure parallel downloads (iOS only) and cellular access
 setConfig({
   maxParallelDownloads: 8,  // Max simultaneous connections per host (iOS)
-  allowsCellularAccess: false,  // Only download over WiFi
+  allowsCellularAccess: false,  // iOS: only download over WiFi
 })
 
 // Enable verbose logging with callback
