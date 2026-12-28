@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.7.0
+
+### 🐛 Bug Fixes
+
+- Android 14 and later: a download that was started in the background, e.g. from a headless task or a push message, ran without protection and was cut off a few seconds after the app's background work had ended. It now runs as an ordinary job, which Android starts again until the file is complete ([#9](https://github.com/fivecar/react-native-background-downloader/issues/9))
+
 ## v4.6.0
 
 Android only. iOS and the JavaScript API are the same as in v4.5.6.

@@ -68,6 +68,8 @@ Android has three of them, and the library picks per download:
 | 14-15 (API 34-35) | UIDT job, falling back to `DownloadManager` | The job can only be scheduled while the app is visible, so a download started from the background runs through `DownloadManager` instead |
 | 13 and below | `DownloadManager`, falling back to the foreground service | The service also takes over when `DownloadManager` refuses the destination path |
 
+**Downloads started in the background on Android 14 and later:** Android refuses a UIDT job then, and usually the foreground service too. If `DownloadManager` can't take the download either, it runs as an ordinary job. Android may start that one later, stops it after some minutes, and then starts it again, so a large file can take several rounds. It continues from the partial file under the conditions above.
+
 A UIDT job is not subject to App Standby quotas, keeps running when the app is backgrounded, and is the only path where the library manages the download's notification, so notification grouping only applies to downloads that run as jobs. A download that resumes after a pause always resumes as a UIDT job on Android 14+, whichever mechanism started it.
 
 ### Max parallel downloads on Android

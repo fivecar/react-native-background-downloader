@@ -112,14 +112,15 @@ class MeteredNetworkTest {
 
   private fun requests() = JSONArray(askServer("/requests"))
 
-  private fun download(isAllowedOverMetered: Boolean) {
+  private fun download(isAllowedOverMetered: Boolean, isUserInitiated: Boolean = true) {
     val isScheduled = UIDTDownloadJobService.scheduleDownload(
       context = context,
       configId = ID,
       url = "$SERVER/file",
       destination = destination.path,
       headers = emptyMap(),
-      isAllowedOverMetered = isAllowedOverMetered
+      isAllowedOverMetered = isAllowedOverMetered,
+      isUserInitiated = isUserInitiated
     )
     assertTrue(isScheduled)
   }
@@ -179,6 +180,18 @@ class MeteredNetworkTest {
     download(isAllowedOverMetered = true)
     loseWifiHalfway()
 
+    assertFinishedWith('a')
+    assertEquals("\"a\"", requests().getJSONObject(1).getString("ifRange"))
+  }
+
+  @Test
+  fun anOrdinaryJobStartedInTheBackgroundContinuesToo() {
+    activity.close()
+    download(isAllowedOverMetered = false, isUserInitiated = false)
+    loseWifiHalfway()
+    assertNothingHappensWithoutWifi(requestsBefore = 1)
+
+    setWifi(true)
     assertFinishedWith('a')
     assertEquals("\"a\"", requests().getJSONObject(1).getString("ifRange"))
   }

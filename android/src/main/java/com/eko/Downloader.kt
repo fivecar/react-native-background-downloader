@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import androidx.annotation.RequiresApi
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.WritableMap
 import java.io.File
@@ -353,19 +354,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
       UIDTDownloadJobService.downloadListener = listener
 
       // Schedule UIDT job
-      val scheduled = UIDTDownloadJobService.scheduleDownload(
-        context = context,
-        configId = info.configId,
-        url = info.url,
-        destination = info.destination,
-        headers = info.headers,
-        startByte = info.bytesDownloaded,
-        totalBytes = info.bytesTotal,
-        metadata = info.metadata,
-        isAllowedOverMetered = info.isAllowedOverMetered
-      )
-
-      if (scheduled) {
+      if (scheduleJob(info, isUserInitiated = true)) {
         RNBackgroundDownloaderModuleImpl.logD(TAG, "Using UIDT job for download: ${info.configId}")
         return true
       }
@@ -393,6 +382,12 @@ class Downloader(private val context: Context, private val storageManager: com.e
         context.startForegroundService(startIntent)
       } catch (e: Exception) {
         RNBackgroundDownloaderModuleImpl.logW(TAG, "Could not start foreground service: ${e.message}")
+        // The app is in the background. Without a job, the download would only go on for as long
+        // as Android leaves the process alone
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && scheduleJob(info, isUserInitiated = false)) {
+          RNBackgroundDownloaderModuleImpl.logD(TAG, "Using an ordinary job for download: ${info.configId}")
+          return true
+        }
       }
     } else {
       context.startService(startIntent)
@@ -432,6 +427,21 @@ class Downloader(private val context: Context, private val storageManager: com.e
 
     return true
   }
+
+  @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+  private fun scheduleJob(info: PausedDownloadInfo, isUserInitiated: Boolean): Boolean =
+    UIDTDownloadJobService.scheduleDownload(
+      context = context,
+      configId = info.configId,
+      url = info.url,
+      destination = info.destination,
+      headers = info.headers,
+      startByte = info.bytesDownloaded,
+      totalBytes = info.bytesTotal,
+      metadata = info.metadata,
+      isAllowedOverMetered = info.isAllowedOverMetered,
+      isUserInitiated = isUserInitiated
+    )
 
   /**
    * Start a new download using ResumableDownloader (HTTP-based download): a UIDT

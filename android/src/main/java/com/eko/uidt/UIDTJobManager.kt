@@ -197,6 +197,9 @@ object UIDTJobManager {
      * @param isAllowedOverMetered Whether the transfer may use metered networks (cellular).
      *        When false the job requires an unmetered network, matching
      *        DownloadManager.Request.setAllowedOverMetered(false) semantics.
+     * @param isUserInitiated Android only accepts user-initiated jobs while the app is
+     *        visible. It accepts an ordinary one anytime, but may start it later, and stops it
+     *        after some minutes. It then starts it again, and the download continues.
      * @return true if job was scheduled successfully. Returns false - never throws -
      *         when the app's JobScheduler quota leaves no room for the job, so the
      *         caller falls back to the foreground service.
@@ -210,7 +213,8 @@ object UIDTJobManager {
         startByte: Long = 0,
         totalBytes: Long = -1,
         metadata: String = "{}",
-        isAllowedOverMetered: Boolean
+        isAllowedOverMetered: Boolean,
+        isUserInitiated: Boolean = true
     ): Boolean {
         if (!isUIDTAvailable()) {
             RNBackgroundDownloaderModuleImpl.logW(UIDTConstants.TAG, "UIDT requires Android 14+, falling back to foreground service")
@@ -236,7 +240,7 @@ object UIDTJobManager {
         }
 
         try {
-            return scheduleJob(context, jobScheduler, jobId, configId, url, destination, headers, startByte, totalBytes, metadata, isAllowedOverMetered)
+            return scheduleJob(context, jobScheduler, jobId, configId, url, destination, headers, startByte, totalBytes, metadata, isAllowedOverMetered, isUserInitiated)
         } finally {
             // The job is in the system now (or was rejected), so the reservation
             // has done its job either way
@@ -259,7 +263,8 @@ object UIDTJobManager {
         startByte: Long,
         totalBytes: Long,
         metadata: String,
-        isAllowedOverMetered: Boolean
+        isAllowedOverMetered: Boolean,
+        isUserInitiated: Boolean
     ): Boolean {
         // Store headers for later retrieval (PersistableBundle can't store Map<String, String>).
         // Written before scheduling, not after: onStartJob can run on the main thread
@@ -285,9 +290,9 @@ object UIDTJobManager {
         // behavior as DownloadManager.Request.setAllowedOverMetered(false).
         val networkRequest = NetworkRequestUtils.internetRequest(requireUnmetered = !isAllowedOverMetered)
 
-        // Build the job with UIDT flag
+        // Build the job
         val jobInfo = JobInfo.Builder(jobId, ComponentName(context, UIDTDownloadJobService::class.java))
-            .setUserInitiated(true)
+            .setUserInitiated(isUserInitiated)
             .setRequiredNetwork(networkRequest)
             .setExtras(extras)
             // Estimate network bytes for better scheduling (use 100MB as default estimate)
@@ -312,7 +317,7 @@ object UIDTJobManager {
         val success = result == JobScheduler.RESULT_SUCCESS
 
         if (success) {
-            RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "Scheduled UIDT job for $configId (jobId=$jobId, isAllowedOverMetered=$isAllowedOverMetered)")
+            RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "Scheduled UIDT job for $configId (jobId=$jobId, isAllowedOverMetered=$isAllowedOverMetered, isUserInitiated=$isUserInitiated)")
         } else {
             RNBackgroundDownloaderModuleImpl.logE(UIDTConstants.TAG, "Failed to schedule UIDT job for $configId")
             // Nothing will consume the state written above - the download runs
