@@ -27,6 +27,11 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
     private const val TAG = "ResumableDownloader"
     private const val HTTP_RANGE_NOT_SATISFIABLE = 416
 
+    // Unique across all downloads: a transfer that is still ending looks up its download by ID,
+    // and must not take the state of a new download with the same ID for its own
+    private val lastSessionId = AtomicLong(0)
+    private fun newSessionId(): Long = lastSessionId.incrementAndGet()
+
     @Volatile
     private var maxConcurrentTransfers = DownloadConstants.DEFAULT_MAX_PARALLEL_DOWNLOADS
 
@@ -64,7 +69,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
     var hasReportedBegin: Boolean = false,
     // Session counter to detect stale threads after pause/resume. Its lock guards the
     // partial file, see ifCurrentSession
-    val sessionId: AtomicLong = AtomicLong(0),
+    val sessionId: AtomicLong = AtomicLong(newSessionId()),
     // Whether this download may transfer over metered networks
     val isAllowedOverMetered: Boolean = true,
     // When set, the HTTP connection is opened on this specific network so an
@@ -296,7 +301,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
   fun pause(id: String): Boolean {
     val state = activeDownloads[id] ?: return false
 
-    // Increment session ID FIRST to invalidate current thread
+    // Change the session ID FIRST to invalidate current thread
     val newSessionId = invalidateSession(state)
     state.isPaused.set(true)
 
@@ -347,7 +352,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
     val state = activeDownloads[id] ?: return false
     RNBackgroundDownloaderModuleImpl.logD(TAG, "Cancelling download: $id")
 
-    // Increment session ID to invalidate any running threads immediately
+    // Change the session ID to invalidate any running threads immediately
     invalidateSession(state)
 
     // Set cancelled flag
@@ -395,7 +400,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
 
   /** Once this has returned, the transfer that was running no longer touches the file. */
   private fun invalidateSession(state: DownloadState): Long =
-    synchronized(state.sessionId) { state.sessionId.incrementAndGet() }
+    synchronized(state.sessionId) { newSessionId().also { state.sessionId.set(it) } }
 
   /**
    * Runs [block], which changes the partial file or its validator, unless this transfer has been

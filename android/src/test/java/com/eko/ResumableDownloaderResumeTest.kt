@@ -10,6 +10,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -192,6 +193,19 @@ class ResumableDownloaderResumeTest {
       assertEquals(state.bytesDownloaded.get(), destination.length())
       downloader.cancel(ID)
     }
+  }
+
+  @Test
+  fun `a download started again under the same ID gets a session of its own`() {
+    served = Version('a', eTag = "\"v1\"")
+    start(Outcome())
+    val first = downloader.getState(ID)!!.sessionId.get()
+    downloader.cancel(ID)
+    start(Outcome())
+
+    // Otherwise a transfer of the first one that is still ending could go on with the second
+    assertNotEquals(first, downloader.getState(ID)!!.sessionId.get())
+    downloader.cancel(ID)
   }
 
   @Test

@@ -19,7 +19,7 @@ Android only. iOS and the JavaScript API are the same as in v4.5.6.
 ### Fixes on top of upstream
 
 - **A resumed download could hold bytes of two versions of a file**, and was still reported as done. A resume asked for the rest of the file by position alone and appended whatever came back, even if the file had changed on the server meanwhile (a new version, or content that differs per request, such as inserted ads). The library now remembers the file's strong `ETag`, or else its `Last-Modified` date, and sends it as `If-Range`. It also checks that the answer continues the same file, since some servers ignore `If-Range`. If that isn't certain, the download starts over.
-- A transfer that was paused or replaced at the wrong moment could still write into the file afterwards.
+- A transfer that was paused or replaced at the wrong moment could still write into the file afterwards, or go on as the download that replaced it.
 - A download that starts over reports its progress again from the start.
 - Android 14 and later: a download that may use mobile data goes on with it when Wi-Fi is lost, instead of trying the lost network until it fails.
 - A download that waits for an unmetered network no longer starts on Wi-Fi without working internet, such as one with a login page.
