@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+  <!-- The tests download from a plain http server on the device -->
+  <application android:usesCleartextTraffic="true">
+    <!-- User-initiated jobs can only be scheduled while the app is visible -->
+    <activity android:name="com.eko.VisibleActivity" android:exported="true" />
+  </application>
+</manifest>

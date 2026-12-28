@@ -9,11 +9,14 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.util.Log
-import android.webkit.MimeTypeMap
 import com.eko.handlers.OnBegin
 import com.eko.handlers.OnProgress
 import com.eko.handlers.OnProgressState
+import com.eko.interfaces.BeginCallback
+import com.eko.uidt.UIDTUploadJobs
 import com.eko.utils.HeaderUtils
+import com.eko.utils.ReadableConverters
+import com.eko.utils.RedirectResolver
 import com.eko.utils.StorageManager
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
@@ -25,8 +28,6 @@ import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -35,6 +36,10 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
   companion object {
     const val NAME = "RNBackgroundDownloader"
+
+    // What the notification's Cancel reports to JS (CANCELLED in JS)
+    const val CANCELLED_BY_USER_MESSAGE = "Download cancelled by user"
+    const val CANCELLED_BY_USER_ERROR_CODE = -1
 
     private val stateMap = mapOf(
       DownloadManager.STATUS_FAILED to DownloadConstants.TASK_CANCELING,
@@ -45,6 +50,10 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     )
 
     private val sharedLock = Any()
+
+    // Signature permission held by DownloadProvider, the only legitimate sender
+    // of DOWNLOAD_COMPLETE
+    private const val DOWNLOAD_COMPLETE_PERMISSION = "android.permission.SEND_DOWNLOAD_COMPLETED_INTENTS"
 
     // Controls whether debug logs are enabled
     @Volatile
@@ -63,45 +72,25 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       if (isLogsEnabled) Log.e(tag, message)
     }
 
-    /**
-     * Convert a ReadableMap to JSONObject.
-     * Handles nested maps and arrays properly.
-     */
-    fun readableMapToJsonObject(map: ReadableMap?): JSONObject? {
-      if (map == null) return null
-      val json = JSONObject()
-      val iterator = map.keySetIterator()
-      while (iterator.hasNextKey()) {
-        val key = iterator.nextKey()
-        when (map.getType(key)) {
-          ReadableType.Null -> json.put(key, JSONObject.NULL)
-          ReadableType.Boolean -> json.put(key, map.getBoolean(key))
-          ReadableType.Number -> json.put(key, map.getDouble(key))
-          ReadableType.String -> json.put(key, map.getString(key))
-          ReadableType.Map -> json.put(key, readableMapToJsonObject(map.getMap(key)))
-          ReadableType.Array -> json.put(key, readableArrayToJsonArray(map.getArray(key)))
-        }
-      }
-      return json
-    }
+    // The live module instance, set once initialize() has run and cleared on
+    // invalidate(). Lets native-only entry points (the notification Cancel
+    // action) reuse the exact same teardown as a call coming from JS.
+    @Volatile
+    private var activeInstance: RNBackgroundDownloaderModuleImpl? = null
 
     /**
-     * Convert a ReadableArray to JSONArray.
+     * Stop a download from native code, going through the same path as a
+     * task.stop() call from JS (progress tracking, resumable/DownloadManager
+     * cancellation, persisted state cleanup).
+     *
+     * @return `true` when the module was alive and handled the stop, `false`
+     * when there is no instance yet (e.g. a broadcast cold-started the process)
+     * and the caller has to fall back to a narrower cancellation.
      */
-    private fun readableArrayToJsonArray(array: ReadableArray?): org.json.JSONArray? {
-      if (array == null) return null
-      val json = org.json.JSONArray()
-      for (i in 0 until array.size()) {
-        when (array.getType(i)) {
-          ReadableType.Null -> json.put(JSONObject.NULL)
-          ReadableType.Boolean -> json.put(array.getBoolean(i))
-          ReadableType.Number -> json.put(array.getDouble(i))
-          ReadableType.String -> json.put(array.getString(i))
-          ReadableType.Map -> json.put(readableMapToJsonObject(array.getMap(i)))
-          ReadableType.Array -> json.put(readableArrayToJsonArray(array.getArray(i)))
-        }
-      }
-      return json
+    fun stopTaskFromNative(configId: String): Boolean {
+      val instance = activeInstance ?: return false
+      instance.stopTask(configId)
+      return true
     }
   }
 
@@ -148,6 +137,8 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
   // Upload task configs mapping configId -> config
   private val uploadConfigs = mutableMapOf<String, RNBGDUploadTaskConfig>()
+  // How long each upload's job waits for completeHandler, so a resume keeps it
+  private val uploadHoldMs = mutableMapOf<String, Long>()
 
   // Flag to track if module is fully initialized
   @Volatile
@@ -159,6 +150,34 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
   // Map to store metadata for paused downloads
   private val configIdToMetadata = mutableMapOf<String, String>()
+
+  // Map to store the metered-network permission per download so pause/resume and
+  // recovery snapshots keep the constraint that the download was started with
+  private val configIdToIsAllowedOverMetered = mutableMapOf<String, Boolean>()
+
+  /** The metadata a download was started with. */
+  private fun resolveMetadata(configId: String): String =
+    configIdToMetadata[configId]
+      // Not in memory after an app restart, but a job that went on still has it
+      ?: (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+        UIDTDownloadJobService.getJobMetadata(configId)
+      else null)
+      ?: "{}"
+
+  /**
+   * Resolve the metered-network permission for a download: the in-memory intent
+   * recorded at start wins, then the caller-supplied persisted source (UIDT job
+   * extras, download state or task config), then the permissive default. Keeps
+   * the precedence policy in one place for every pause/snapshot path.
+   */
+  private fun resolveIsAllowedOverMetered(configId: String, persistedValue: Boolean?): Boolean {
+    return configIdToIsAllowedOverMetered[configId] ?: persistedValue ?: true
+  }
+
+  // DownloadManager ids whose end was already reported. A failure is broadcast twice (by the
+  // progress loop and by DownloadManager), and the task is only cleaned up after the media
+  // scanner, so the second broadcast would report it again.
+  private val endedDownloadIds = mutableSetOf<Long>()
 
   // Last time (ms) a recovery snapshot was persisted for a resumable download,
   // used to throttle snapshot writes from the frequent progress callbacks.
@@ -222,6 +241,11 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         headersMap.putString(key, value)
       }
       onBeginDownload(id, headersMap, expectedBytes)
+      // Save the size now: the first progress snapshot comes only after the throttle
+      // interval, and a download recovered after a force-stop before it had no total
+      if (expectedBytes > 0) {
+        maybeSnapshotActiveResumable(id, 0, expectedBytes, force = true)
+      }
     }
 
     override fun onProgress(id: String, bytesDownloaded: Long, bytesTotal: Long) {
@@ -234,23 +258,27 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     override fun onComplete(id: String, location: String, bytesDownloaded: Long, bytesTotal: Long) {
       // Drop any buffered progress for this task so it cannot arrive in JS after downloadComplete
       progressReporter.clearPendingReport(id)
-      eventEmitter.emitComplete(id, location, bytesDownloaded, bytesTotal)
 
-      // Clean up all download state
+      // Clean up all download state. Before the event, as its handler may stop the task,
+      // which deletes the file of a download that hasn't finished
       synchronized(sharedLock) {
-        cleanupDownloadState(id)
+        cleanupDownloadState(id, removePausedState = false)
+        downloader.removePausedState(id, deleteFile = false)
       }
+      eventEmitter.emitComplete(id, location, bytesDownloaded, bytesTotal)
     }
 
     override fun onError(id: String, error: String, errorCode: Int) {
       // Drop any buffered progress for this task so it cannot arrive in JS after downloadFailed
       progressReporter.clearPendingReport(id)
-      eventEmitter.emitFailed(id, error, errorCode)
 
-      // Clean up all download state
+      // Clean up all download state, except for what a resume needs. Before the event, as
+      // its handler may resume the task or start it again
       synchronized(sharedLock) {
-        cleanupDownloadState(id)
+        val isKept = downloader.keepFailedDownload(id, errorCode)
+        cleanupDownloadState(id, removePausedState = !isKept)
       }
+      eventEmitter.emitFailed(id, error, errorCode)
     }
   }
 
@@ -281,9 +309,11 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
   }
 
   fun setMaxParallelDownloads(max: Int) {
-    // Android DownloadManager doesn't support setting max parallel downloads
-    // This is a no-op on Android, but we keep the method for API consistency
-    logD(NAME, "setMaxParallelDownloads called with $max (no-op on Android)")
+    // Caps the transfers the library's own downloader runs at once - the path
+    // with no scheduler in front of it. DownloadManager and the JobScheduler
+    // queue their own work, so downloads running through them are unaffected.
+    ResumableDownloader.setMaxConcurrentTransfers(max)
+    logD(NAME, "setMaxParallelDownloads: $max")
   }
 
   fun setAllowsCellularAccess(allows: Boolean) {
@@ -296,6 +326,8 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
   fun setNotificationGroupingConfig(config: ReadableMap) {
     val enabled = if (config.hasKey("enabled")) config.getBoolean("enabled") else false
     val showNotificationsEnabled = if (config.hasKey("showNotificationsEnabled")) config.getBoolean("showNotificationsEnabled") else false
+    val showCompletionNotification = if (config.hasKey("showCompletionNotification")) config.getBoolean("showCompletionNotification") else false
+    val showCancelAction = if (config.hasKey("showCancelAction")) config.getBoolean("showCancelAction") else false
     val mode = if (config.hasKey("mode")) config.getString("mode") ?: "individual" else "individual"
     val texts = if (config.hasKey("texts")) config.getMap("texts") else null
 
@@ -310,15 +342,23 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
     // Store the config for use by UIDTDownloadJobService
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-      UIDTDownloadJobService.setNotificationGroupingConfig(enabled, showNotificationsEnabled, mode, textsMap)
+      UIDTDownloadJobService.setNotificationGroupingConfig(
+        enabled,
+        showNotificationsEnabled,
+        showCompletionNotification,
+        showCancelAction,
+        mode,
+        textsMap
+      )
     }
 
-    logD(NAME, "setNotificationGroupingConfig: enabled=$enabled, showNotificationsEnabled=$showNotificationsEnabled, mode=$mode, texts=$textsMap")
+    logD(NAME, "setNotificationGroupingConfig: enabled=$enabled, showNotificationsEnabled=$showNotificationsEnabled, showCompletionNotification=$showCompletionNotification, showCancelAction=$showCancelAction, mode=$mode, texts=$textsMap")
   }
 
   fun initialize() {
     ee = reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
     isInitialized = true
+    activeInstance = this
     registerDownloadReceiver()
 
     // Set the listener for resumable downloads (used by the background service)
@@ -360,10 +400,16 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         UIDTDownloadJobService.cancelNotification(reactContext, configId)
       }
       logD(NAME, "Cancelled all download notifications on invalidate")
+      // Nothing would end the upload jobs once the module is gone
+      UIDTUploadJobs.releaseAll(reactContext)
     }
 
     unregisterDownloadReceiver()
     downloader.unbindService()
+
+    if (activeInstance === this) {
+      activeInstance = null
+    }
   }
 
   private fun registerDownloadReceiver() {
@@ -376,56 +422,75 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
     downloadReceiver = object : BroadcastReceiver() {
       override fun onReceive(context: Context, intent: Intent) {
-        val downloadId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
+        handleDownloadEnded(context, intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1))
+      }
+    }
+    downloader.downloadEndedHandler = { downloadId -> handleDownloadEnded(reactContext, downloadId) }
 
-        // Check if this download is being intentionally cancelled (paused or stopped)
-        val cancelIntent = downloader.getCancelIntent(downloadId)
-        if (cancelIntent != null) {
-          downloader.clearCancelIntent(downloadId)
-          logD(NAME, "Ignoring broadcast for ${cancelIntent.name.lowercase()} download: $downloadId")
-          return
+    // DOWNLOAD_COMPLETE isn't a protected broadcast on every Android version, and
+    // the receiver has to be exported for DownloadManager to reach it. Requiring
+    // DownloadProvider's signature permission keeps other apps from sending a fake
+    // one, which would end (and remove) a download that is still running.
+    compatRegisterReceiver(reactContext, downloadReceiver!!, filter, true, DOWNLOAD_COMPLETE_PERMISSION)
+    isReceiverRegistered = true
+  }
+
+  private fun handleDownloadEnded(context: Context, downloadId: Long) {
+    // Check if this download is being intentionally cancelled (paused or stopped)
+    val cancelIntent = downloader.getCancelIntent(downloadId)
+    if (cancelIntent != null) {
+      downloader.clearCancelIntent(downloadId)
+      logD(NAME, "Ignoring broadcast for ${cancelIntent.name.lowercase()} download: $downloadId")
+      return
+    }
+
+    val config = downloadIdToConfig[downloadId]
+
+    if (config != null) {
+      if (!synchronized(sharedLock) { endedDownloadIds.add(downloadId) }) {
+        logD(NAME, "Ignoring repeated broadcast for download: $downloadId")
+        return
+      }
+      val downloadStatus = downloader.checkDownloadStatus(downloadId)
+      val status = downloadStatus.getInt("status")
+      val localUri = downloadStatus.getString("localUri")
+
+      stopTaskProgress(config.id)
+
+      synchronized(sharedLock) {
+        // Drop any buffered progress that slipped past stopTaskProgress's clearPendingReport
+        // (the polling thread may have re-added it between clearPendingReport and this lock)
+        progressReporter.clearPendingReport(config.id)
+        when (status) {
+          DownloadManager.STATUS_SUCCESSFUL -> {
+            onSuccessfulDownload(config, downloadStatus)
+          }
+          DownloadManager.STATUS_FAILED -> {
+            onFailedDownload(config, downloadStatus)
+          }
         }
 
-        val config = downloadIdToConfig[downloadId]
-
-        if (config != null) {
-          val downloadStatus = downloader.checkDownloadStatus(downloadId)
-          val status = downloadStatus.getInt("status")
-          val localUri = downloadStatus.getString("localUri")
-
-          stopTaskProgress(config.id)
-
-          synchronized(sharedLock) {
-            // Drop any buffered progress that slipped past stopTaskProgress's clearPendingReport
-            // (the polling thread may have re-added it between clearPendingReport and this lock)
-            progressReporter.clearPendingReport(config.id)
-            when (status) {
-              DownloadManager.STATUS_SUCCESSFUL -> {
-                onSuccessfulDownload(config, downloadStatus)
-              }
-              DownloadManager.STATUS_FAILED -> {
-                onFailedDownload(config, downloadStatus)
-              }
-            }
-
-            if (localUri != null) {
-              // Prevent memory leaks from MediaScanner.
-              // Download successful, clean task after media scanning.
-              val paths = arrayOf(localUri)
-              MediaScannerConnection.scanFile(context, paths, null) { _, _ ->
-                stopTask(config.id)
-              }
+        if (localUri != null) {
+          // Prevent memory leaks from MediaScanner.
+          // Download successful, clean task after media scanning.
+          val paths = arrayOf(localUri)
+          MediaScannerConnection.scanFile(context, paths, null) { _, _ ->
+            if (status == DownloadManager.STATUS_SUCCESSFUL) {
+              // Not stopTask: DownloadManager.remove() deletes the downloaded file too
+              releaseCompletedTask(config.id)
             } else {
-              // Download failed, clean task.
               stopTask(config.id)
             }
+            // Cleaned up: a later broadcast finds no config
+            synchronized(sharedLock) { endedDownloadIds.remove(downloadId) }
           }
+        } else {
+          // Download failed, clean task.
+          stopTask(config.id)
+          endedDownloadIds.remove(downloadId)
         }
       }
     }
-
-    compatRegisterReceiver(reactContext, downloadReceiver!!, filter, true)
-    isReceiverRegistered = true
   }
 
   // TAKEN FROM
@@ -434,20 +499,24 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     context: Context,
     receiver: BroadcastReceiver,
     filter: IntentFilter,
-    exported: Boolean
+    exported: Boolean,
+    broadcastPermission: String? = null
   ) {
     if (Build.VERSION.SDK_INT >= 34 && context.applicationInfo.targetSdkVersion >= 34) {
       context.registerReceiver(
         receiver,
         filter,
+        broadcastPermission,
+        null,
         if (exported) Context.RECEIVER_EXPORTED else Context.RECEIVER_NOT_EXPORTED
       )
     } else {
-      context.registerReceiver(receiver, filter)
+      context.registerReceiver(receiver, filter, broadcastPermission, null)
     }
   }
 
   private fun unregisterDownloadReceiver() {
+    downloader.downloadEndedHandler = null
     downloadReceiver?.let {
       try {
         reactContext.unregisterReceiver(it)
@@ -459,6 +528,10 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     }
   }
 
+  // False once the download was paused, stopped or finished: all of them remove it
+  private fun isTracked(downloadId: Long, config: RNBGDTaskConfig): Boolean =
+    synchronized(sharedLock) { downloadIdToConfig[downloadId] === config }
+
   private fun resumeTasks(downloadId: Long, config: RNBGDTaskConfig) {
     Thread {
       try {
@@ -466,14 +539,28 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         var bytesTotal: Long = 0
 
         if (!config.reportedBegin) {
-          val onBeginCallable = OnBegin(config, this::onBeginDownload)
-          val onBeginFuture = cachedExecutorPool.submit(onBeginCallable)
-          val onBeginState = onBeginFuture.get()
-          bytesTotal = onBeginState.expectedBytes
+          val requestHeaders = synchronized(sharedLock) { configIdToHeaders[config.id] } ?: emptyMap()
+          // The HEAD request can take a while; a download that ended meanwhile gets no begin
+          val onBegin = BeginCallback { configId, headers, expectedBytes ->
+            if (isTracked(downloadId, config)) onBeginDownload(configId, headers, expectedBytes)
+          }
+          val onBeginCallable = OnBegin(config, onBegin, requestHeaders)
+          try {
+            bytesTotal = cachedExecutorPool.submit(onBeginCallable).get().expectedBytes
+          } catch (e: Exception) {
+            // The HEAD request is only for the size; some servers reject it (e.g. presigned
+            // GET URLs). Report begin with an unknown size and still track progress.
+            logW(NAME, "resumeTasks: HEAD request failed for ${config.id}: ${e.message}")
+            bytesTotal = -1
+            onBegin.onBegin(config.id, Arguments.createMap(), -1)
+          }
 
-          config.reportedBegin = true
-          downloadIdToConfig[downloadId] = config
-          saveDownloadIdToConfigMap()
+          synchronized(sharedLock) {
+            // Writing it back would list a stopped or finished download again on every launch
+            if (downloadIdToConfig[downloadId] !== config) return@Thread
+            config.reportedBegin = true
+            saveDownloadIdToConfigMap()
+          }
         }
 
         val onProgressCallable = OnProgress(
@@ -484,8 +571,10 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
           bytesTotal,
           this::onProgressDownload
         )
-        val onProgressFuture = cachedExecutorPool.submit(onProgressCallable)
-        configIdToProgressFuture[config.id] = onProgressFuture
+        synchronized(sharedLock) {
+          if (downloadIdToConfig[downloadId] !== config) return@Thread
+          configIdToProgressFuture[config.id] = cachedExecutorPool.submit(onProgressCallable)
+        }
       } catch (e: Exception) {
         logE(NAME, "resumeTasks: ${Log.getStackTraceString(e)}")
       }
@@ -522,6 +611,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     configIdToDownloadId.remove(configId)
     configIdToHeaders.remove(configId)
     configIdToMetadata.remove(configId)
+    configIdToIsAllowedOverMetered.remove(configId)
     configIdToLastSnapshotMs.remove(configId)
     progressReporter.clearDownloadState(configId)
     // Drop any force-stop recovery snapshot for this download.
@@ -543,115 +633,48 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
    * If the app is force-stopped, restoreRecoverableDownloads() uses this snapshot to
    * surface the download again via getExistingDownloadTasks.
    */
-  private fun maybeSnapshotActiveResumable(configId: String, bytesDownloaded: Long, bytesTotal: Long) {
-    val now = System.currentTimeMillis()
-    val last = configIdToLastSnapshotMs[configId] ?: 0L
-    if (now - last < DownloadConstants.RECOVERY_SNAPSHOT_INTERVAL_MS) {
-      return
-    }
-    configIdToLastSnapshotMs[configId] = now
-
-    // The active state lives in the foreground-service ResumableDownloader (Android < 14)
-    // or, on Android 14+, in the UIDT job. Check both so force-stop recovery works on
-    // every supported version.
-    val state = downloader.getActiveResumableDownloads()[configId]
-      ?: (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-        UIDTDownloadJobService.getJobDownloadState(configId)
-      else null)
-      ?: return
-    val headers = configIdToHeaders[configId] ?: state.headers
-    val metadata = configIdToMetadata[configId] ?: "{}"
-
-    downloader.saveActiveDownloadSnapshot(
-      configId = configId,
-      url = state.url,
-      destination = state.destination,
-      headers = headers,
-      bytesDownloaded = bytesDownloaded,
-      bytesTotal = bytesTotal,
-      metadata = metadata
-    )
-  }
-
-  /**
-   * Resolve redirects for a URL up to maxRedirects limit
-   * @param originalUrl The original URL to follow
-   * @param maxRedirects Maximum number of redirects to follow (0 means no redirect resolution)
-   * @param headers Headers to include in redirect resolution requests
-   * @return The final resolved URL, or original URL if maxRedirects is 0 or resolution fails
-   */
-  private fun resolveRedirects(originalUrl: String, maxRedirects: Int, headers: ReadableMap?): String {
-    if (maxRedirects <= 0) {
-      return originalUrl
-    }
-
-    try {
-      var currentUrl = originalUrl
-      var redirectCount = 0
-
-      while (redirectCount < maxRedirects) {
-        val url = URL(currentUrl)
-        val connection = url.openConnection() as HttpURLConnection
-
-        // Add headers to the redirect resolution request
-        HeaderUtils.applyToConnection(connection, headers)
-
-        // Add default headers for consistency with DownloadManager
-        HeaderUtils.applyDefaultHeaders(connection, headers)
-
-        connection.instanceFollowRedirects = false
-        connection.requestMethod = "HEAD" // Use HEAD to avoid downloading content
-        connection.connectTimeout = DownloadConstants.REDIRECT_TIMEOUT_MS
-        connection.readTimeout = DownloadConstants.REDIRECT_TIMEOUT_MS
-
-        val responseCode = connection.responseCode
-
-        if (responseCode in 300..399) {
-          // This is a redirect
-          val location = connection.getHeaderField("Location")
-          if (location == null) {
-            logW(NAME, "Redirect response without Location header at: $currentUrl")
-            break
-          }
-
-          // Handle relative URLs
-          currentUrl = when {
-            location.startsWith("/") -> {
-              val baseUrl = URL(currentUrl)
-              "${baseUrl.protocol}://${baseUrl.host}$location"
-            }
-            !location.startsWith("http") -> {
-              val baseUrl = URL(currentUrl)
-              "${baseUrl.protocol}://${baseUrl.host}/$location"
-            }
-            else -> location
-          }
-
-          logD(NAME, "Redirect ${redirectCount + 1}/$maxRedirects: $currentUrl -> $location")
-          redirectCount++
-        } else {
-          // Not a redirect, we've found the final URL
-          break
-        }
-
-        connection.disconnect()
+  private fun maybeSnapshotActiveResumable(configId: String, bytesDownloaded: Long, bytesTotal: Long, force: Boolean = false) {
+    // Runs on download threads: the maps and the load-modify-save of the snapshot
+    // store must not interleave with another download's save or a cleanup
+    synchronized(sharedLock) {
+      val now = System.currentTimeMillis()
+      val last = configIdToLastSnapshotMs[configId] ?: 0L
+      if (!force && now - last < DownloadConstants.RECOVERY_SNAPSHOT_INTERVAL_MS) {
+        return
       }
+      configIdToLastSnapshotMs[configId] = now
 
-      if (redirectCount >= maxRedirects) {
-        logW(
-          NAME,
-          "Reached maximum redirects ($maxRedirects) for URL: $originalUrl. Final URL: $currentUrl"
+      // The active state lives in the foreground-service ResumableDownloader (Android < 14)
+      // or, on Android 14+, in the UIDT job. Check both so force-stop recovery works on
+      // every supported version.
+      val state = downloader.getActiveResumableDownloads()[configId]
+        ?: (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+          UIDTDownloadJobService.getJobDownloadState(configId)
+        else null)
+        ?: return
+      val headers = configIdToHeaders[configId] ?: state.requestedHeaders
+      val metadata = resolveMetadata(configId)
+      // Persisted fallback: the UIDT job extras survive process death for jobs the
+      // JobScheduler restarted in a fresh process; the download state carries the
+      // flag on the foreground-service path.
+      val persistedIsAllowedOverMetered =
+        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+          UIDTDownloadJobService.getJobIsAllowedOverMetered(configId)
+        else null)
+          ?: state.isAllowedOverMetered
+
+      downloader.saveActiveDownloadSnapshot(
+        Downloader.PausedDownloadInfo(
+          configId = configId,
+          url = state.requestedUrl,
+          destination = state.destination,
+          headers = headers,
+          bytesDownloaded = bytesDownloaded,
+          bytesTotal = bytesTotal,
+          metadata = metadata,
+          isAllowedOverMetered = resolveIsAllowedOverMetered(configId, persistedIsAllowedOverMetered)
         )
-      } else {
-        logD(NAME, "Resolved URL after $redirectCount redirects: $currentUrl")
-      }
-
-      return currentUrl
-
-    } catch (e: Exception) {
-      logE(NAME, "Failed to resolve redirects for URL: $originalUrl. Error: ${e.message}")
-      // Return original URL if redirect resolution fails
-      return originalUrl
+      )
     }
   }
 
@@ -678,7 +701,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
           // If passed as object, convert to JSON string properly
           try {
             val map = options.getMap("metadata")
-            readableMapToJsonObject(map)?.toString() ?: "{}"
+            ReadableConverters.toJsonObject(map)?.toString() ?: "{}"
           } catch (e: Exception) {
             logW(NAME, "Failed to convert metadata map to string: ${e.message}")
             "{}"
@@ -689,10 +712,11 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     } else null
 
     val progressIntervalScope = options.getInt("progressInterval")
-    val progressMinBytesScope = options.getDouble("progressMinBytes").toLong()
-    if (progressIntervalScope > 0 || progressMinBytesScope > 0) {
+    // 0 is a valid value (percentage only), so it has to be applied too
+    val progressMinBytesScope = if (options.hasKey("progressMinBytes")) options.getDouble("progressMinBytes").toLong() else -1L
+    if (progressIntervalScope > 0 || progressMinBytesScope >= 0) {
       val newInterval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else progressReporter.getProgressInterval()
-      val newMinBytes = if (progressMinBytesScope > 0) progressMinBytesScope else progressReporter.getProgressMinBytes()
+      val newMinBytes = if (progressMinBytesScope >= 0) progressMinBytesScope else progressReporter.getProgressMinBytes()
       progressReporter.configure(newInterval, newMinBytes)
       // Sync notification update interval with progress interval for Android 14+
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -726,7 +750,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     // Resolve redirects if maxRedirects is specified
     if (maxRedirects > 0) {
       logD(NAME, "Resolving redirects for URL: $url (maxRedirects: $maxRedirects)")
-      url = resolveRedirects(url, maxRedirects, headers)
+      url = RedirectResolver.resolve(url, maxRedirects, headers)
       logD(NAME, "Final resolved URL: $url")
     }
 
@@ -758,10 +782,6 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     // DownloadManager requires external storage for downloads
     // Use app's private external files directory: /storage/emulated/0/Android/data/<package>/files/
     // This keeps files private to the app while being compatible with DownloadManager
-    val uuid = (System.currentTimeMillis() and 0xfffffff).toInt()
-    val extension = MimeTypeMap.getFileExtensionFromUrl(destination)
-    val filename = "$uuid.$extension"
-
     // Get external files directory and validate it's a proper external storage path
     val externalFilesDir = reactContext.getExternalFilesDir(null)
     val isValidExternalPath = externalFilesDir != null &&
@@ -775,34 +795,66 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
     // Helper function to start download with DownloadManager and track state
     fun startDownloadManagerDownload(downloadId: Long) {
-      val config = RNBGDTaskConfig(id, url, destination, metadataValue)
+      val config = RNBGDTaskConfig(id, url, destination, metadataValue, isAllowedOverMetered = isAllowedOverMetered)
       synchronized(sharedLock) {
         // Clean up any stale state from previous downloads with the same ID
-        downloader.cleanupStaleState(id)
+        downloader.cleanupStaleState(id, destination)
         // Clear any stale progress data and initialize tracking for new download
         progressReporter.clearDownloadState(id)
         progressReporter.initializeDownload(id)
         configIdToDownloadId[id] = downloadId
         configIdToHeaders[id] = headersMap
         configIdToMetadata[id] = metadataValue
+        configIdToIsAllowedOverMetered[id] = isAllowedOverMetered
         downloadIdToConfig[downloadId] = config
         saveDownloadIdToConfigMap()
         resumeTasks(downloadId, config)
       }
     }
 
-    // Helper function to fall back to ResumableDownloader
-    fun startWithResumableDownloader() {
+    // Helper function to run the download through the library's own downloader:
+    // a UIDT job on Android 14+, the foreground service below that.
+    // Returns whether a mechanism took it; with allowServiceFallback = false a
+    // download that can't get a UIDT job comes back unstarted so the caller can
+    // try DownloadManager instead.
+    fun startWithResumableDownloader(allowServiceFallback: Boolean = true): Boolean {
+      val spec = Downloader.PausedDownloadInfo(
+        configId = id,
+        url = url,
+        destination = destination,
+        headers = headersMap,
+        bytesDownloaded = 0L,
+        bytesTotal = -1L,
+        metadata = metadataValue,
+        isAllowedOverMetered = isAllowedOverMetered
+      )
       synchronized(sharedLock) {
         // Clean up any stale state from previous downloads with the same ID
-        downloader.cleanupStaleState(id)
+        downloader.cleanupStaleState(id, destination)
         // Clear any stale progress data and initialize tracking for new download
         progressReporter.clearDownloadState(id)
         progressReporter.initializeDownload(id)
         configIdToHeaders[id] = headersMap
         configIdToMetadata[id] = metadataValue
+        configIdToIsAllowedOverMetered[id] = isAllowedOverMetered
+        // Persist an initial recovery snapshot right away: progress-driven
+        // snapshots only start with the first received byte, so without this a
+        // download parked at 0 bytes (e.g. waiting for an unmetered network)
+        // would vanish without a trace if the app is force-stopped.
+        downloader.saveActiveDownloadSnapshot(spec)
+        configIdToLastSnapshotMs[id] = System.currentTimeMillis()
       }
-      downloader.startResumableDownload(id, url, destination, headersMap, resumableDownloadListener, metadataValue)
+
+      val started = downloader.startResumableDownload(spec, resumableDownloadListener, allowServiceFallback)
+      if (!started) {
+        // Nothing took the download - drop the bookkeeping so the mechanism the
+        // caller tries next starts from a clean slate
+        synchronized(sharedLock) {
+          downloader.removeActiveDownloadSnapshot(id)
+          configIdToLastSnapshotMs.remove(id)
+        }
+      }
+      return started
     }
 
     // On Android 16+ (API 36), DownloadManager has strict path restrictions and throws
@@ -811,6 +863,22 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       logD(NAME, "Android 16+ detected: Using ResumableDownloader to avoid DownloadManager path restrictions")
       startWithResumableDownloader()
       return
+    }
+
+    // On Android 14/15, prefer a UIDT job: it isn't subject to App Standby
+    // quotas, and it is the only path where the library manages the download's
+    // notification, so grouping, the completion notification, the Cancel action
+    // and per-download titles work for a fresh download instead of only after a
+    // pause/resume. DownloadManager stays as the fallback for when the job can't
+    // be scheduled - most importantly download() called from the background,
+    // where user-initiated jobs are refused. It also takes the downloads that must
+    // not run over roaming, which only it can enforce.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && isAllowedOverRoaming) {
+      if (startWithResumableDownloader(allowServiceFallback = false)) {
+        logD(NAME, "Android 14+: using a UIDT job for download: $id")
+        return
+      }
+      logD(NAME, "Android 14+: no UIDT job for $id, using DownloadManager")
     }
 
     if (isValidExternalPath) {
@@ -831,22 +899,13 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         startWithResumableDownloader()
       }
     } else {
-      // External files directory path is invalid or null
-      // Try setDestinationInExternalFilesDir as fallback, then ResumableDownloader if that fails
+      // External files directory path is invalid or null (e.g. OnePlus devices returning
+      // /data/local/tmp/external/). DownloadManager could only save under its own name in
+      // the external files dir, not at the destination, so the completed file wouldn't be
+      // where the task expects it. ResumableDownloader writes to the destination directly.
       logW(NAME, "External files directory path may be invalid for DownloadManager: ${externalFilesDir?.absolutePath}")
-
-      try {
-        // Try standard setDestinationInExternalFilesDir - may work on some devices
-        request.setDestinationInExternalFilesDir(reactContext, null, filename)
-        startDownloadManagerDownload(downloader.download(request))
-        logD(NAME, "Using setDestinationInExternalFilesDir for download: $id")
-      } catch (e: Exception) {
-        // DownloadManager failed - fall back to ResumableDownloader
-        // This handles OnePlus and other devices that return paths like /data/local/tmp/external/
-        logW(NAME, "DownloadManager failed with: ${e.message}")
-        logD(NAME, "Using ResumableDownloader as fallback for download: $id")
-        startWithResumableDownloader()
-      }
+      logD(NAME, "Using ResumableDownloader for download: $id")
+      startWithResumableDownloader()
     }
   }
 
@@ -854,14 +913,20 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
   // If it's already using ResumableDownloader, it pauses the HTTP connection.
   fun pauseTask(configId: String) {
     synchronized(sharedLock) {
+      // Progress buffered before the pause would otherwise go out with another task's batch
+      progressReporter.clearPendingReport(configId)
       // First check if it's an active resumable download
       if (downloader.isResumableDownload(configId)) {
         // Get state before pausing - check both UIDT jobs and regular service
         var state: ResumableDownloader.DownloadState? = null
+        var uidtIsAllowedOverMetered: Boolean? = null
 
         // Check UIDT jobs first (Android 14+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
           state = UIDTDownloadJobService.getJobDownloadState(configId)
+          // Read from the job extras before pausing - pausing removes the job
+          // (and its extras) from the registry
+          uidtIsAllowedOverMetered = UIDTDownloadJobService.getJobIsAllowedOverMetered(configId)
         }
 
         // Fall back to regular service if not found in UIDT jobs
@@ -869,22 +934,29 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
           state = downloader.resumableDownloader.getState(configId)
         }
 
+        val metadata = resolveMetadata(configId)
+
         // Pause the download
         val paused = downloader.pauseResumable(configId)
 
         if (paused && state != null) {
           // Save to persistent storage so we can resume after app restart
-          val headers = configIdToHeaders[configId] ?: state.headers
-          val metadata = configIdToMetadata[configId] ?: "{}"
+          val headers = configIdToHeaders[configId] ?: state.requestedHeaders
 
           downloader.savePausedDownloadState(
-            configId = configId,
-            url = state.url,
-            destination = state.destination,
-            headers = headers,
-            bytesDownloaded = state.bytesDownloaded.get(),
-            bytesTotal = state.bytesTotal,
-            metadata = metadata
+            Downloader.PausedDownloadInfo(
+              configId = configId,
+              url = state.requestedUrl,
+              destination = state.destination,
+              headers = headers,
+              bytesDownloaded = state.bytesDownloaded.get(),
+              bytesTotal = state.bytesTotal,
+              metadata = metadata,
+              isAllowedOverMetered = resolveIsAllowedOverMetered(
+                configId,
+                uidtIsAllowedOverMetered ?: state.isAllowedOverMetered
+              )
+            )
           )
 
           // Now tracked as an explicit paused download - drop the recovery snapshot.
@@ -903,12 +975,13 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         if (config != null) {
           val headers = configIdToHeaders[configId] ?: emptyMap()
           val metadata = configIdToMetadata[configId] ?: config.metadata
+          val isAllowedOverMetered = resolveIsAllowedOverMetered(configId, config.isAllowedOverMetered)
 
           // Stop progress tracking
           stopTaskProgress(configId)
 
           // Pause the download (this cancels DownloadManager and saves state)
-          val paused = downloader.pause(downloadId, configId, config.url, config.destination, headers, metadata)
+          val paused = downloader.pause(downloadId, configId, config.url, config.destination, headers, metadata, isAllowedOverMetered)
 
           if (paused) {
             // Remove from DownloadManager tracking
@@ -918,6 +991,31 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
             logD(NAME, "Paused DownloadManager download: $configId")
           }
         }
+        return
+      }
+
+      // Finally, check for a UIDT job that is scheduled but not yet running -
+      // e.g. held pending by its unmetered-network constraint. Such a job is
+      // invisible to the branches above (no registry entry until onStartJob),
+      // and without this it would start downloading despite the user's pause
+      // once its network constraint is satisfied.
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val pending = UIDTDownloadJobService.cancelPendingJob(reactContext, configId)
+        if (pending != null) {
+          downloader.savePausedDownloadState(
+            Downloader.PausedDownloadInfo(
+              configId = configId,
+              url = pending.url,
+              destination = pending.destination,
+              headers = configIdToHeaders[configId] ?: pending.headers,
+              bytesDownloaded = pending.startByte,
+              bytesTotal = pending.totalBytes,
+              metadata = configIdToMetadata[configId] ?: pending.metadata,
+              isAllowedOverMetered = pending.isAllowedOverMetered
+            )
+          )
+          logD(NAME, "Paused pending UIDT job: $configId at byte ${pending.startByte}")
+        }
       }
     }
   }
@@ -925,6 +1023,16 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
   // Resume a paused download using HTTP Range headers via ResumableDownloader.
   fun resumeTask(configId: String) {
     synchronized(sharedLock) {
+      // A download cancelled from its notification while the module wasn't up has
+      // nothing left to resume. End it the way the live Cancel does, so the task
+      // isn't left DOWNLOADING in JS with no event to come
+      if (storageManager.loadCancelledDownloads().containsKey(configId)) {
+        stopTask(configId)
+        eventEmitter.emitFailed(configId, CANCELLED_BY_USER_MESSAGE, CANCELLED_BY_USER_ERROR_CODE)
+        logD(NAME, "resumeTask: $configId was cancelled from its notification")
+        return
+      }
+
       // First check if it's a paused UIDT job (Android 14+)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
         if (UIDTDownloadJobService.isPausedJob(configId)) {
@@ -943,6 +1051,13 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
       // Check if we have saved paused state from a DownloadManager download
       if (downloader.isPaused(configId)) {
+        // Not in memory after an app restart or an error, and the recovery snapshots of
+        // the resumed download are made from these
+        downloader.getPausedInfo(configId)?.let {
+          configIdToHeaders[configId] = it.headers
+          configIdToMetadata[configId] = it.metadata
+          configIdToIsAllowedOverMetered[configId] = it.isAllowedOverMetered
+        }
         val resumed = downloader.resume(configId, resumableDownloadListener)
         if (resumed) {
           logD(NAME, "Resumed download via ResumableDownloader: $configId")
@@ -973,6 +1088,20 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
       // Clean up all download state
       cleanupDownloadState(configId, downloadId)
+      // Forget the cancel CancelDownloadReceiver kept while the module wasn't up.
+      // Here, not in cleanupDownloadState: the listener of an earlier, invalidated
+      // module still runs that for the very cancel the receiver has just kept
+      storageManager.removeCancelledDownload(configId)
+    }
+  }
+
+  /**
+   * Drop the bookkeeping for a download that finished, keeping its file.
+   */
+  private fun releaseCompletedTask(configId: String) {
+    synchronized(sharedLock) {
+      stopTaskProgress(configId)
+      cleanupDownloadState(configId, configIdToDownloadId[configId], removePausedState = false)
     }
   }
 
@@ -989,9 +1118,11 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     }
 
     try {
-      // Currently this method doesn't have any implementation on Android
-      // as completion handlers are handled differently than iOS.
-      // This defensive structure ensures Firebase Performance compatibility.
+      // Ends the job an upload holds after it finished (see UIDTUploadJobs);
+      // there is nothing to end for anything else
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        UIDTUploadJobs.release(configId)
+      }
       logD(NAME, "completeHandler executed successfully for configId: $configId")
 
     } catch (e: Exception) {
@@ -1073,10 +1204,17 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
                   processedIds.add(config.id)
                   configIdToDownloadId[config.id] = downloadId
                   progressReporter.setPercent(config.id, percent)
+
+                  if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    // Finished while the app wasn't running, so no event was sent; it's
+                    // reported here as done once, then forgotten so it isn't listed again
+                    // on every launch (and a later stop can't remove its file)
+                    releaseCompletedTask(config.id)
+                  }
                 }
-              } else if (downloadId != null) {
-                downloader.cancel(downloadId)
               }
+              // An unknown ID is left alone: DownloadManager also lists what other
+              // libraries of the app download (ML Kit models, for example)
             } while (cursor.moveToNext())
           }
         }
@@ -1084,11 +1222,38 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         logE(NAME, "getExistingDownloadTasks: ${Log.getStackTraceString(e)}")
       }
 
-      // Phase 2: Query active UIDT jobs (Android 14+)
-      // On Android 14+, downloads may use UIDT instead of DownloadManager
+      // Phase 1b: Downloads cancelled from their notification while the module
+      // wasn't up (CancelDownloadReceiver), so no JS heard the cancel. Reported
+      // until JS stops them or downloads their ID again, and ahead of the phases
+      // below, so nothing a race left behind (a job, or a pause record recovered
+      // from a snapshot) reports them as still going
+      for ((configId, metadata) in storageManager.loadCancelledDownloads()) {
+        if (processedIds.contains(configId)) {
+          continue
+        }
+
+        val params = Arguments.createMap()
+        params.putString("id", configId)
+        params.putString("metadata", metadata)
+        params.putInt("state", DownloadConstants.TASK_SUSPENDED)
+        params.putDouble("bytesDownloaded", 0.0)
+        params.putDouble("bytesTotal", 0.0)
+        params.putBoolean("cancelledByUser", true)
+
+        foundTasks.pushMap(params)
+        processedIds.add(configId)
+      }
+
+      // Phase 2: Query UIDT jobs (Android 14+)
+      // On Android 14+, downloads may use UIDT instead of DownloadManager.
+      // Scheduled-but-not-yet-started jobs are included: they have no registry
+      // entry (that is filled in onStartJob), so without them a download waiting
+      // on its network constraint - or every job at all after a process restart -
+      // would be missing from the list while its transfer is still coming.
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
         try {
-          val uidtJobs = UIDTDownloadJobService.getAllActiveJobs()
+          val uidtJobs = UIDTDownloadJobService.getAllActiveJobs() +
+            UIDTDownloadJobService.getScheduledJobs(reactContext)
 
           for (job in uidtJobs) {
             // Skip if already processed from DownloadManager
@@ -1137,6 +1302,25 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         processedIds.add(configId)
       }
 
+      // Phase 3b: Downloads that finished while the app wasn't running (Android 14+ jobs
+      // restarted in a process without the app). Reported once, as completed
+      for ((configId, info) in downloader.takeFinishedDownloads()) {
+        if (processedIds.contains(configId)) {
+          continue
+        }
+
+        val params = Arguments.createMap()
+        params.putString("id", configId)
+        params.putString("metadata", info.metadata)
+        params.putInt("state", DownloadConstants.TASK_COMPLETED)
+        params.putDouble("bytesDownloaded", info.bytesDownloaded.toDouble())
+        params.putDouble("bytesTotal", info.bytesDownloaded.toDouble())
+        params.putString("destination", info.destination)
+
+        foundTasks.pushMap(params)
+        processedIds.add(configId)
+      }
+
       // Phase 4: Add active resumable downloads (in-progress via ResumableDownloader).
       // These run in the foreground service (Android < 14) and are invisible to
       // DownloadManager, so without this phase getExistingDownloadTasks misses them
@@ -1149,7 +1333,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
         val params = Arguments.createMap()
         params.putString("id", configId)
-        params.putString("metadata", configIdToMetadata[configId] ?: "{}")
+        params.putString("metadata", resolveMetadata(configId))
         params.putInt(
           "state",
           if (state.isPaused.get()) DownloadConstants.TASK_SUSPENDED else DownloadConstants.TASK_RUNNING
@@ -1318,26 +1502,67 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       }
       // Use progress reporter for batching
       uploadProgressReporter.reportProgress(id, bytesUploaded, bytesTotal)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        UIDTUploadJobs.reportProgress(reactContext, id, bytesUploaded, bytesTotal)
+      }
     }
 
-    override fun onComplete(id: String, responseCode: Int, responseBody: String, bytesUploaded: Long, bytesTotal: Long) {
+    override fun onPartComplete(id: String, part: UploadPartResult) {
+      synchronized(sharedLock) {
+        uploadConfigs[id]?.let { config ->
+          // A new list: the persisted one may be serialized concurrently
+          config.completedParts = config.completedParts.orEmpty() + part
+          storageManager.saveUploadConfigs(uploadConfigs)
+        }
+      }
+    }
+
+    override fun onComplete(
+      id: String,
+      responseCode: Int,
+      responseBody: String,
+      responseHeaders: Map<String, String>,
+      parts: List<UploadPartResult>?,
+      bytesUploaded: Long,
+      bytesTotal: Long
+    ) {
       synchronized(sharedLock) {
         uploadConfigs[id]?.state = DownloadConstants.TASK_COMPLETED
         uploadConfigs.remove(id)
+        // Progress still buffered must not arrive after uploadComplete
+        uploadProgressReporter.clearDownloadState(id)
         // Remove from persistent storage on completion
         storageManager.saveUploadConfigs(uploadConfigs)
+        uploadHoldMs.remove(id)
       }
-      uploadEventEmitter.emitComplete(id, responseCode, responseBody, bytesUploaded, bytesTotal)
+      // Before the event: JS may call completeHandler as soon as it gets it
+      endUploadTransfer(id)
+      uploadEventEmitter.emitComplete(id, responseCode, responseBody, responseHeaders, parts, bytesUploaded, bytesTotal)
     }
 
     override fun onError(id: String, error: String, errorCode: Int) {
       synchronized(sharedLock) {
         uploadConfigs[id]?.state = DownloadConstants.TASK_CANCELING
         uploadConfigs.remove(id)
+        uploadProgressReporter.clearDownloadState(id)
         // Remove from persistent storage on error
         storageManager.saveUploadConfigs(uploadConfigs)
+        uploadHoldMs.remove(id)
       }
+      endUploadTransfer(id)
       uploadEventEmitter.emitFailed(id, error, errorCode)
+    }
+  }
+
+  private fun endUploadTransfer(id: String) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      UIDTUploadJobs.onTransferEnded(reactContext, id)
+    }
+  }
+
+  private fun cancelUploadJob(id: String) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      UIDTUploadJobs.onTransferCancelled(reactContext, id)
     }
   }
 
@@ -1355,7 +1580,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         ReadableType.Map -> {
           try {
             val map = options.getMap("metadata")
-            readableMapToJsonObject(map)?.toString() ?: "{}"
+            ReadableConverters.toJsonObject(map)?.toString() ?: "{}"
           } catch (e: Exception) {
             logW(NAME, "Failed to convert metadata map to string: ${e.message}")
             "{}"
@@ -1392,12 +1617,21 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       result
     } else null
 
+    val partUrls = if (options.hasKey("partUrls") && !options.isNull("partUrls")) {
+      options.getArray("partUrls")?.let { array -> (0 until array.size()).mapNotNull { array.getString(it) } }
+    } else null
+    val partSize = if (options.hasKey("partSize") && !options.isNull("partSize")) options.getDouble("partSize").toLong() else 0L
+    val completeHandlerTimeoutMs = if (options.hasKey("androidCompleteHandlerTimeout") && !options.isNull("androidCompleteHandlerTimeout")) {
+      options.getDouble("androidCompleteHandlerTimeout").toLong().coerceAtLeast(0L)
+    } else null
+
     // Progress settings
     val progressIntervalScope = options.getInt("progressInterval")
-    val progressMinBytesScope = options.getDouble("progressMinBytes").toLong()
-    if (progressIntervalScope > 0 || progressMinBytesScope > 0) {
+    // 0 is a valid value (percentage only), so it has to be applied too
+    val progressMinBytesScope = if (options.hasKey("progressMinBytes")) options.getDouble("progressMinBytes").toLong() else -1L
+    if (progressIntervalScope > 0 || progressMinBytesScope >= 0) {
       val newInterval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else uploadProgressReporter.getProgressInterval()
-      val newMinBytes = if (progressMinBytesScope > 0) progressMinBytesScope else uploadProgressReporter.getProgressMinBytes()
+      val newMinBytes = if (progressMinBytesScope >= 0) progressMinBytesScope else uploadProgressReporter.getProgressMinBytes()
       uploadProgressReporter.configure(newInterval, newMinBytes)
     }
 
@@ -1415,7 +1649,9 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       headers = headers,
       fieldName = fieldName,
       mimeType = mimeType,
-      parameters = parameters
+      parameters = parameters,
+      partUrls = partUrls,
+      partSize = partSize
     )
 
     synchronized(sharedLock) {
@@ -1425,26 +1661,53 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       storageManager.saveUploadConfigs(uploadConfigs)
     }
 
+    startUploadJob(id, source, completeHandlerTimeoutMs)
     uploader.startUpload(config, uploadListener)
+  }
+
+  /**
+   * Give the upload a user-initiated data transfer job, which keeps the app's network
+   * up in the background on Android 14+. Without one the upload still runs, but only
+   * while the app is in the foreground.
+   */
+  private fun startUploadJob(id: String, source: String, completeHandlerTimeoutMs: Long?) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+    val holdMs = completeHandlerTimeoutMs ?: UIDTUploadJobs.DEFAULT_HOLD_MS
+    synchronized(sharedLock) { uploadHoldMs[id] = holdMs }
+    UIDTUploadJobs.start(reactContext, id, File(source.removePrefix("file://")).length(), holdMs)
   }
 
   fun pauseUploadTask(configId: String) {
     synchronized(sharedLock) {
       uploadConfigs[configId]?.state = DownloadConstants.TASK_SUSPENDED
+      uploadProgressReporter.clearPendingReport(configId)
       // Persist state change
       storageManager.saveUploadConfigs(uploadConfigs)
     }
     uploader.pause(configId)
+    cancelUploadJob(configId)
     logD(NAME, "Paused upload: $configId")
   }
 
   fun resumeUploadTask(configId: String) {
-    synchronized(sharedLock) {
+    val config = synchronized(sharedLock) {
       uploadConfigs[configId]?.state = DownloadConstants.TASK_RUNNING
       // Persist state change
       storageManager.saveUploadConfigs(uploadConfigs)
+      // A resumed upload starts over, so progress thresholds start from 0 too
+      uploadProgressReporter.clearDownloadState(configId)
+      uploadProgressReporter.initializeDownload(configId)
+      uploadConfigs[configId]
     }
-    uploader.resume(configId, uploadListener)
+    if (config != null) {
+      startUploadJob(configId, config.source, synchronized(sharedLock) { uploadHoldMs[configId] })
+    }
+    if (!uploader.resume(configId, uploadListener) && config != null && uploader.getState(configId) == null) {
+      // Restored after a restart: nothing is in memory to resume, so upload it again
+      uploader.startUpload(config, uploadListener)
+      logD(NAME, "Restarted restored upload: $configId")
+      return
+    }
     logD(NAME, "Resumed upload: $configId")
   }
 
@@ -1456,6 +1719,9 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       storageManager.saveUploadConfigs(uploadConfigs)
     }
     uploader.cancel(configId)
+    // JS stops every finished upload too, right before onDone: a job held for
+    // completeHandler stays, only a transfer still running loses its job
+    cancelUploadJob(configId)
     logD(NAME, "Stopped upload: $configId")
   }
 

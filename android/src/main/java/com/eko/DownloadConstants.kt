@@ -13,18 +13,31 @@ object DownloadConstants {
     const val CONNECT_TIMEOUT_MS = 30_000  // 30 seconds
 
     /** Timeout for reading HTTP response (milliseconds) */
-    const val READ_TIMEOUT_MS = 30_000  // 30 seconds
+    const val READ_TIMEOUT_MS = 20_000  // 20 seconds without data: the transfer has stalled
+
+    /**
+     * Waits before each retry of a transfer the network cut off (timeout, reset, lost
+     * connection). The count starts over whenever a retry gets data through.
+     */
+    val NETWORK_RETRY_DELAYS_MS = longArrayOf(1_000, 2_000, 4_000, 8_000, 15_000)
 
     /** Timeout for HEAD requests when fetching headers (milliseconds) */
     const val HEAD_REQUEST_READ_TIMEOUT_MS = 60_000  // 60 seconds
 
     /** Timeout for redirect resolution requests (milliseconds) */
     const val REDIRECT_TIMEOUT_MS = 10_000  // 10 seconds
+    // http -> https redirects the resumable downloader follows itself (the
+    // platform follows same-scheme ones); bounds a redirect loop between the two
+    const val MAX_SCHEME_REDIRECTS = 5
+    // Upload response bodies past this are cut off before they reach JS
+    const val MAX_UPLOAD_RESPONSE_CHARS = 1024 * 1024
 
     // ========== Download Buffer ==========
 
     /** Size of buffer for reading download data (bytes) */
-    const val BUFFER_SIZE = 8192  // 8KB
+    // Each read reports progress, so on a fast connection a small buffer means thousands
+    // of reports a second
+    const val BUFFER_SIZE = 64 * 1024  // 64KB
 
     // ========== Progress Reporting ==========
 
@@ -36,6 +49,13 @@ object DownloadConstants {
 
     /** Interval for persisting in-progress resumable download recovery snapshots (milliseconds) */
     const val RECOVERY_SNAPSHOT_INTERVAL_MS = 2_000L
+
+    /**
+     * Grace period before classifying an IO error on an unmetered-only download (milliseconds).
+     * A socket abort caused by network loss/metering usually arrives before ConnectivityService
+     * updates the network's capabilities and delivers onLost - re-check after this delay.
+     */
+    const val UNMETERED_RECHECK_DELAY_MS = 3_000L
 
     // ========== HTTP Headers ==========
 
@@ -79,6 +99,9 @@ object DownloadConstants {
     /** Other/unknown error */
     const val ERR_OTHERS = 100
 
+    /** The server stalled or the connection timed out; the same code as iOS (NSURLErrorTimedOut) */
+    const val ERR_TIMED_OUT = -1001
+
     // ========== Service Configuration ==========
 
     /** Notification channel ID for foreground service */
@@ -90,6 +113,18 @@ object DownloadConstants {
     /** Wake lock timeout (milliseconds) - 1 hour */
     const val WAKELOCK_TIMEOUT_MS = 60 * 60 * 1000L
 
-    /** Number of concurrent download threads */
-    const val DOWNLOAD_THREAD_POOL_SIZE = 3
+    /**
+     * Transfers the library's own downloader runs at once by default, matching
+     * the JS `maxParallelDownloads` default. Downloads over the limit wait for a
+     * slot instead of each taking a thread and a socket of their own.
+     */
+    const val DEFAULT_MAX_PARALLEL_DOWNLOADS = 4
+
+    /**
+     * How long a download may wait for the download service to connect before it
+     * is failed. Binding normally completes in milliseconds; the wait only runs
+     * long when the system refused to start the service at all, and a download
+     * left parked there would never report anything to JS.
+     */
+    const val SERVICE_START_TIMEOUT_MS = 15_000L
 }

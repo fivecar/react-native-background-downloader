@@ -1,0 +1,117 @@
+name: Pull Request
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: 24
+
+jobs:
+  js:
+    name: JS (typecheck, lint, jest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: yarn
+      # prepare builds lib/ and plugin/build, which the expo-plugin test loads
+      - run: yarn install --frozen-lockfile
+      - run: yarn typecheck
+      - run: yarn lint
+      - run: yarn test
+
+  android:
+    name: Android (unit tests, API ${{ matrix.api-level }} emulator)
+    strategy:
+      fail-fast: false
+      matrix:
+        # 34 introduced user-initiated jobs, and 36 changed their quotas
+        api-level: [34, 36]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: yarn
+          cache-dependency-path: |
+            yarn.lock
+            example/yarn.lock
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v6
+
+      - run: yarn install --frozen-lockfile
+      # The library builds against the React Native of the example app, whose
+      # Android project is generated and not committed
+      - run: yarn install --frozen-lockfile
+        working-directory: example
+      - run: npx expo prebuild --platform android --no-install
+        working-directory: example
+
+      # Robolectric fetches its Android versions itself, without retries
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: robolectric-${{ hashFiles('android/build.gradle') }}
+      - name: Unit tests
+        run: yarn test:android
+      - name: Build the emulator tests
+        run: ./gradlew :fivecar_react-native-background-downloader:assembleDebugAndroidTest -PreactNativeArchitectures=x86_64
+        working-directory: example/android
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Emulator tests
+        timeout-minutes: 30
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          working-directory: example/android
+          script: |
+            node ../../android/src/androidTest/server.mjs > /dev/null 2>&1 & sleep 1
+            ./gradlew :fivecar_react-native-background-downloader:connectedDebugAndroidTest -PreactNativeArchitectures=x86_64
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-test-reports-${{ matrix.api-level }}
+          path: android/build/reports
+          retention-days: 14
+
+  # The one check that branch rules require, so changing the jobs above doesn't
+  # mean editing the rules. always() makes it fail, not skip, when a job fails
+  # (a skipped required check counts as passing).
+  ci:
+    name: CI
+    needs: [js, android]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success"
