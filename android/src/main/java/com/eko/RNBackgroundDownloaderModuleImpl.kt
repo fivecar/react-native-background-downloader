@@ -237,7 +237,8 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
   private val promoteJobsWhenVisible = object : LifecycleEventListener {
     override fun onHostResume() {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        UIDTDownloadJobService.promoteWaitingJobs(reactContext)
+        // Not while a stop or pause removes one of them
+        synchronized(sharedLock) { UIDTDownloadJobService.promoteWaitingJobs(reactContext) }
       }
     }
     override fun onHostPause() = Unit

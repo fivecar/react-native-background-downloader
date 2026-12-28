@@ -897,6 +897,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
       inputStream = this.inputStream,
       hasReportedBegin = this.hasReportedBegin,
       sessionId = this.sessionId,
+      listener = this.listener,
       isAllowedOverMetered = this.isAllowedOverMetered,
       network = this.network
     )
