@@ -7,12 +7,15 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.database.Cursor
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.WritableMap
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Wrapper around Android's DownloadManager for managing file downloads.
@@ -29,6 +32,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
 
   companion object {
     private const val TAG = "RNBackgroundDownloader"
+    private const val HTTP_RANGE_NOT_SATISFIABLE = 416
   }
 
   val downloadManager: DownloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -41,6 +45,10 @@ class Downloader(private val context: Context, private val storageManager: com.e
   // Track which config IDs are using resumable downloads (paused state)
   // This is loaded from persistent storage and synchronized with it
   private val pausedDownloads = ConcurrentHashMap<String, PausedDownloadInfo>()
+
+  // Downloads that finished while the app wasn't running, found on recovery. Reported once
+  // as completed by getExistingDownloadTasks (takeFinishedDownloads)
+  private val finishedDownloads = ConcurrentHashMap<String, PausedDownloadInfo>()
 
   // Track download IDs that are being intentionally cancelled (to ignore broadcast events)
   // The value indicates the cancellation intent: PAUSING or STOPPING
@@ -76,6 +84,12 @@ class Downloader(private val context: Context, private val storageManager: com.e
   val resumableDownloader: ResumableDownloader
     get() = downloadService?.resumableDownloader ?: fallbackResumableDownloader
 
+  /**
+   * The canonical per-download record: everything needed to start, persist, or
+   * resume one download. It travels through start, pause/resume and the
+   * recovery-snapshot paths, so a new per-download option is added here once
+   * instead of in every signature along the way.
+   */
   data class PausedDownloadInfo(
     val configId: String,
     val url: String,
@@ -83,7 +97,8 @@ class Downloader(private val context: Context, private val storageManager: com.e
     val headers: Map<String, String>,
     val bytesDownloaded: Long,
     val bytesTotal: Long,
-    val metadata: String = "{}"
+    val metadata: String = "{}",
+    val isAllowedOverMetered: Boolean = true
   )
 
   init {
@@ -149,7 +164,10 @@ class Downloader(private val context: Context, private val storageManager: com.e
    * Clean up any stale state for a download ID before starting.
    * This handles cases where a previous download was interrupted without proper cleanup.
    */
-  fun cleanupStaleState(configId: String) {
+  fun cleanupStaleState(configId: String, destination: String) {
+    // A cancel kept from the notification (CancelDownloadReceiver) belongs to the
+    // download this one replaces, and would otherwise report the new one as cancelled
+    storageManager?.removeCancelledDownload(configId)
     // Remove any stale paused state from a previous download with the same ID
     val pausedInfo = pausedDownloads.remove(configId)
     if (pausedInfo != null) {
@@ -160,6 +178,13 @@ class Downloader(private val context: Context, private val storageManager: com.e
       if (destFile.exists()) {
         destFile.delete()
       }
+    }
+    // A failed or paused download with another ID but the same destination loses its
+    // partial file to this one. Forget it, or stopping it would delete the new file
+    val replaced = pausedDownloads.filterValues { it.destination == destination }.keys
+    if (replaced.isNotEmpty()) {
+      replaced.forEach { pausedDownloads.remove(it) }
+      savePausedDownloads()
     }
   }
 
@@ -199,7 +224,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
    * Pause a download. This cancels the DownloadManager download and saves state
    * so it can be resumed later using HTTP Range headers.
    */
-  fun pause(downloadId: Long, configId: String, url: String, destination: String, headers: Map<String, String>, metadata: String = "{}"): Boolean {
+  fun pause(downloadId: Long, configId: String, url: String, destination: String, headers: Map<String, String>, metadata: String, isAllowedOverMetered: Boolean): Boolean {
     // Mark this download as being paused to ignore broadcast events
     cancellingDownloads[downloadId] = CancelIntent.PAUSING
 
@@ -212,53 +237,35 @@ class Downloader(private val context: Context, private val storageManager: com.e
     downloadManager.remove(downloadId)
 
     // Save paused state for later resume
-    val pausedInfo = PausedDownloadInfo(
-      configId = configId,
-      url = url,
-      destination = destination,
-      headers = headers,
-      bytesDownloaded = bytesDownloaded,
-      bytesTotal = bytesTotal,
-      metadata = metadata
+    savePausedDownloadState(
+      PausedDownloadInfo(
+        configId = configId,
+        url = url,
+        destination = destination,
+        headers = headers,
+        bytesDownloaded = bytesDownloaded,
+        bytesTotal = bytesTotal,
+        metadata = metadata,
+        isAllowedOverMetered = isAllowedOverMetered
+      )
     )
-    pausedDownloads[configId] = pausedInfo
-
-    // Persist to storage for app restart persistence
-    savePausedDownloads()
 
     RNBackgroundDownloaderModuleImpl.logD(TAG, "Paused download $configId at $bytesDownloaded/$bytesTotal bytes")
     return true
   }
 
   /**
-   * Save paused download state for a ResumableDownloader download.
+   * Save paused download state so the download can be resumed later.
    * This is called when pausing a download that was started via ResumableDownloader
    * (e.g., on Android 16+ or when DownloadManager path restrictions apply).
    */
-  fun savePausedDownloadState(
-    configId: String,
-    url: String,
-    destination: String,
-    headers: Map<String, String>,
-    bytesDownloaded: Long,
-    bytesTotal: Long,
-    metadata: String = "{}"
-  ) {
-    val pausedInfo = PausedDownloadInfo(
-      configId = configId,
-      url = url,
-      destination = destination,
-      headers = headers,
-      bytesDownloaded = bytesDownloaded,
-      bytesTotal = bytesTotal,
-      metadata = metadata
-    )
-    pausedDownloads[configId] = pausedInfo
+  fun savePausedDownloadState(info: PausedDownloadInfo) {
+    pausedDownloads[info.configId] = info
 
     // Persist to storage for app restart persistence
     savePausedDownloads()
 
-    RNBackgroundDownloaderModuleImpl.logD(TAG, "Saved paused state for resumable download $configId at $bytesDownloaded/$bytesTotal bytes")
+    RNBackgroundDownloaderModuleImpl.logD(TAG, "Saved paused state for download ${info.configId} at ${info.bytesDownloaded}/${info.bytesTotal} bytes")
   }
 
   /**
@@ -287,19 +294,29 @@ class Downloader(private val context: Context, private val storageManager: com.e
     // Persist the removal from paused state (it's now actively downloading)
     savePausedDownloads()
 
-    // Start the foreground service for background download
-    startDownloadService(
-      configId,
-      pausedInfo.url,
-      pausedInfo.destination,
-      pausedInfo.headers,
-      pausedInfo.bytesDownloaded,
-      pausedInfo.bytesTotal,
-      listener,
-      pausedInfo.metadata
-    )
+    // The record's byte count can lag the partial file (e.g. the download was
+    // resumed in-service and transferred further before a force-stop froze the
+    // record). The file grows by sequential appends, so its on-disk length is
+    // the authoritative resume offset - resuming below it would append
+    // mid-stream data at the end of the file and corrupt it. A missing file
+    // (pausing a DownloadManager download removes it, and its partial file
+    // with it) means starting from 0, or only the tail would be saved.
+    val destFile = File(pausedInfo.destination)
+    val onDiskBytes = if (destFile.exists()) destFile.length() else 0L
+    val resumeInfo = if (onDiskBytes != pausedInfo.bytesDownloaded) {
+      RNBackgroundDownloaderModuleImpl.logD(TAG, "Adjusting resume offset for $configId from ${pausedInfo.bytesDownloaded} to on-disk $onDiskBytes bytes")
+      pausedInfo.copy(bytesDownloaded = onDiskBytes)
+    } else {
+      pausedInfo
+    }
 
-    RNBackgroundDownloaderModuleImpl.logD(TAG, "Resuming download $configId from ${pausedInfo.bytesDownloaded} bytes via service")
+    // Progress saves the next snapshot, but the resume can fail before any
+    saveActiveDownloadSnapshot(resumeInfo)
+
+    // Start the foreground service for background download
+    startDownloadService(resumeInfo, listener)
+
+    RNBackgroundDownloaderModuleImpl.logD(TAG, "Resuming download $configId from ${resumeInfo.bytesDownloaded} bytes via service")
     return true
   }
 
@@ -312,17 +329,17 @@ class Downloader(private val context: Context, private val storageManager: com.e
    * - Work properly on Android 16+ where foreground services are restricted
    *
    * On Android < 14, uses the foreground service with dataSync type.
+   *
+   * @param allowServiceFallback when false, a download that can't get a UIDT job
+   *        is reported back to the caller (`false`) instead of being handed to
+   *        the foreground service, so the caller can pick another mechanism.
+   * @return whether a mechanism took the download.
    */
   private fun startDownloadService(
-    configId: String,
-    url: String,
-    destination: String,
-    headers: Map<String, String>,
-    startByte: Long,
-    totalBytes: Long,
+    info: PausedDownloadInfo,
     listener: ResumableDownloader.DownloadListener,
-    metadata: String = "{}"
-  ) {
+    allowServiceFallback: Boolean = true
+  ): Boolean {
     // On Android 14+, use UIDT jobs for better background execution
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
       // Set the listener for UIDT job callbacks
@@ -331,25 +348,36 @@ class Downloader(private val context: Context, private val storageManager: com.e
       // Schedule UIDT job
       val scheduled = UIDTDownloadJobService.scheduleDownload(
         context = context,
-        configId = configId,
-        url = url,
-        destination = destination,
-        headers = headers,
-        startByte = startByte,
-        totalBytes = totalBytes,
-        metadata = metadata
+        configId = info.configId,
+        url = info.url,
+        destination = info.destination,
+        headers = info.headers,
+        startByte = info.bytesDownloaded,
+        totalBytes = info.bytesTotal,
+        metadata = info.metadata,
+        isAllowedOverMetered = info.isAllowedOverMetered
       )
 
       if (scheduled) {
-        RNBackgroundDownloaderModuleImpl.logD(TAG, "Using UIDT job for download: $configId")
-        return
+        RNBackgroundDownloaderModuleImpl.logD(TAG, "Using UIDT job for download: ${info.configId}")
+        return true
+      }
+
+      if (!allowServiceFallback) {
+        RNBackgroundDownloaderModuleImpl.logW(TAG, "UIDT scheduling failed for ${info.configId}, leaving the mechanism to the caller")
+        return false
       }
 
       // Fall through to foreground service if UIDT scheduling fails
       RNBackgroundDownloaderModuleImpl.logW(TAG, "UIDT scheduling failed, falling back to foreground service")
+    } else if (!allowServiceFallback) {
+      return false
     }
 
-    // On Android < 14 or if UIDT fails, use foreground service
+    // On Android < 14 or if UIDT fails, use foreground service.
+    // When isAllowedOverMetered=false the service gates the transfer on an
+    // unmetered network via a ConnectivityManager callback (waits like
+    // DownloadManager's "queued for WiFi" instead of failing).
     // First, ensure the service is started as a foreground service
     // Use a no-op action to just wake up the service
     val startIntent = Intent(context, ResumableDownloadService::class.java)
@@ -364,36 +392,59 @@ class Downloader(private val context: Context, private val storageManager: com.e
     }
 
     // Now use the direct service call path
+    val settled = AtomicBoolean(false)
     executeWhenServiceReady {
+      // Lost the race to the watchdog below - the download was already failed
+      if (!settled.compareAndSet(false, true)) return@executeWhenServiceReady
+
       downloadService?.setDownloadListener(listener)
-      downloadService?.startDownload(configId, url, destination, headers, startByte, totalBytes)
+      downloadService?.startDownload(
+        info.configId,
+        info.url,
+        info.destination,
+        info.headers,
+        info.bytesDownloaded,
+        info.bytesTotal,
+        info.isAllowedOverMetered
+      )
     }
+
+    if (settled.get()) return true
+
+    // The service wasn't connected, so the download is parked until it is. That
+    // normally takes milliseconds, but when the system refuses to start the
+    // service - a background start on Android 12+, say - nothing ever runs the
+    // parked operation, and the task would stay pending in JS with no event
+    // either way. Fail it instead of letting it hang.
+    Handler(Looper.getMainLooper()).postDelayed({
+      if (settled.compareAndSet(false, true)) {
+        RNBackgroundDownloaderModuleImpl.logE(TAG, "Download service never started for ${info.configId}")
+        listener.onError(info.configId, "Could not start the download service", -1)
+      }
+    }, DownloadConstants.SERVICE_START_TIMEOUT_MS)
+
+    return true
   }
 
   /**
-   * Start a new download using ResumableDownloader (HTTP-based download).
-   * This is used as a fallback when DownloadManager can't handle the external storage path
-   * on devices like OnePlus that return invalid paths from getExternalFilesDir().
+   * Start a new download using ResumableDownloader (HTTP-based download): a UIDT
+   * job on Android 14+, the foreground service below that.
+   *
+   * @param allowServiceFallback when false, a download that can't get a UIDT job
+   *        is reported back as `false` instead of falling back to the foreground
+   *        service - used where DownloadManager is still a viable next choice.
+   * @return whether a mechanism took the download.
    */
   fun startResumableDownload(
-    configId: String,
-    url: String,
-    destination: String,
-    headers: Map<String, String>,
+    info: PausedDownloadInfo,
     listener: ResumableDownloader.DownloadListener,
-    metadata: String = "{}"
-  ) {
-    startDownloadService(
-      configId,
-      url,
-      destination,
-      headers,
-      0L,  // Start from beginning
-      -1L, // Total bytes unknown
-      listener,
-      metadata
-    )
-    RNBackgroundDownloaderModuleImpl.logD(TAG, "Started ResumableDownloader for $configId (DownloadManager fallback)")
+    allowServiceFallback: Boolean = true
+  ): Boolean {
+    val started = startDownloadService(info, listener, allowServiceFallback)
+    if (started) {
+      RNBackgroundDownloaderModuleImpl.logD(TAG, "Started ResumableDownloader for ${info.configId}")
+    }
+    return started
   }
 
   /**
@@ -422,7 +473,18 @@ class Downloader(private val context: Context, private val storageManager: com.e
     executeWhenServiceReady {
       downloadService?.setDownloadListener(listener)
     }
-    return downloadService?.resumeDownload(configId) ?: false
+    val resumed = downloadService?.resumeDownload(configId) ?: false
+    if (resumed) {
+      // The download is transferring again - drop the paused record so it can't
+      // resurface after a restart with a byte count that lags the partial file
+      val removed = pausedDownloads.remove(configId)
+      if (removed != null) {
+        savePausedDownloads()
+        // Progress saves the next snapshot, but the resume can fail before any
+        saveActiveDownloadSnapshot(removed)
+      }
+    }
+    return resumed
   }
 
   /**
@@ -474,6 +536,12 @@ class Downloader(private val context: Context, private val storageManager: com.e
     return pausedDownloads.toMap()
   }
 
+  fun takeFinishedDownloads(): Map<String, PausedDownloadInfo> {
+    val finished = finishedDownloads.toMap()
+    finished.keys.forEach { finishedDownloads.remove(it) }
+    return finished
+  }
+
   /**
    * Get all in-progress resumable downloads tracked by the foreground service.
    * On Android 14+ active downloads run as UIDT jobs instead and are not included here.
@@ -488,26 +556,8 @@ class Downloader(private val context: Context, private val storageManager: com.e
    * The byte counter stored here is advisory only - on recovery the resume offset
    * is recomputed from the actual on-disk file length to avoid corruption.
    */
-  fun saveActiveDownloadSnapshot(
-    configId: String,
-    url: String,
-    destination: String,
-    headers: Map<String, String>,
-    bytesDownloaded: Long,
-    bytesTotal: Long,
-    metadata: String = "{}"
-  ) {
-    storageManager?.saveActiveDownload(
-      PausedDownloadInfo(
-        configId = configId,
-        url = url,
-        destination = destination,
-        headers = headers,
-        bytesDownloaded = bytesDownloaded,
-        bytesTotal = bytesTotal,
-        metadata = metadata
-      )
-    )
+  fun saveActiveDownloadSnapshot(info: PausedDownloadInfo) {
+    storageManager?.saveActiveDownload(info)
   }
 
   /**
@@ -515,6 +565,28 @@ class Downloader(private val context: Context, private val storageManager: com.e
    */
   fun removeActiveDownloadSnapshot(configId: String) {
     storageManager?.removeActiveDownload(configId)
+  }
+
+  /**
+   * Keep a failed download as a paused one, so it can continue from its partial file once
+   * the cause is gone (a full disk, an HTTP 503). Stopping it discards the file.
+   *
+   * @return whether there was anything to keep.
+   */
+  fun keepFailedDownload(configId: String, errorCode: Int): Boolean {
+    // The server refused to continue from these bytes, and would again
+    if (errorCode == HTTP_RANGE_NOT_SATISFIABLE) return false
+
+    val snapshot = storageManager?.loadActiveDownloads()?.get(configId) ?: return false
+    // It never got a response, so a file at the destination is from before this download
+    if (snapshot.bytesDownloaded <= 0 && snapshot.bytesTotal <= 0) return false
+
+    // The snapshot's byte count lags the file
+    val fileLength = File(snapshot.destination).length()
+    if (fileLength <= 0) return false
+
+    savePausedDownloadState(snapshot.copy(bytesDownloaded = fileLength))
+    return true
   }
 
   /**
@@ -531,25 +603,39 @@ class Downloader(private val context: Context, private val storageManager: com.e
     }
 
     var recoveredCount = 0
+    val stillLive = mutableSetOf<String>()
     for ((configId, info) in recoverable) {
-      // Skip if it is already tracked as paused, or still running as a UIDT job.
+      // Skip if it is already tracked as paused, or still live as a UIDT job.
       if (pausedDownloads.containsKey(configId)) {
+        stillLive.add(configId)
         continue
       }
+      // isActiveJob only knows jobs that already started in this process, and
+      // this runs at startup - ask the JobScheduler, which still holds the job
+      // whether it is running or waiting on a constraint. Recovering one of
+      // those as paused would double-track a download that is about to start.
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-        UIDTDownloadJobService.isActiveJob(configId)
+        (UIDTDownloadJobService.isActiveJob(configId) ||
+          UIDTDownloadJobService.isScheduledJob(context, configId))
       ) {
+        stillLive.add(configId)
         continue
       }
 
       val destFile = File(info.destination)
       val fileLength = if (destFile.exists()) destFile.length() else 0L
-      if (fileLength <= 0L) {
-        // Nothing downloaded yet - nothing to resume from.
+
+      // Finished with no app to report to: a job that completes in a process without the
+      // app records its final size. Report it as done once, not as paused (resuming a
+      // complete file fails with 416)
+      if (info.bytesTotal > 0 && fileLength >= info.bytesTotal) {
+        finishedDownloads[configId] = info.copy(bytesDownloaded = fileLength)
         continue
       }
 
-      // Use the on-disk length as the authoritative resume offset.
+      // Use the on-disk length as the authoritative resume offset. A length of 0
+      // is still recoverable (restart from the beginning) - e.g. a download that
+      // was parked waiting for an unmetered network when the app was killed.
       pausedDownloads[configId] = info.copy(bytesDownloaded = fileLength)
       recoveredCount++
     }
@@ -559,8 +645,15 @@ class Downloader(private val context: Context, private val storageManager: com.e
       RNBackgroundDownloaderModuleImpl.logD(TAG, "Recovered $recoveredCount interrupted resumable download(s) after force-stop")
     }
 
-    // Clear the active store now that recovery has been processed.
-    sm.clearActiveDownloads()
+    // Drop the snapshots recovery consumed, but keep the ones belonging to
+    // downloads that are still live: a scheduled job that hasn't transferred a
+    // byte yet has no progress callback to re-save its snapshot, so clearing the
+    // whole store would lose it if the app is force-stopped again.
+    for (configId in recoverable.keys) {
+      if (configId !in stillLive) {
+        sm.removeActiveDownload(configId)
+      }
+    }
   }
 
   /**
@@ -602,11 +695,18 @@ class Downloader(private val context: Context, private val storageManager: com.e
     }
   }
 
-  // Manually trigger the receiver from anywhere.
-  fun broadcast(downloadId: Long) {
-    val intent = Intent(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-    intent.putExtra(DownloadManager.EXTRA_DOWNLOAD_ID, downloadId)
-    context.sendBroadcast(intent)
+  /**
+   * Runs the module's download-complete handling for [downloadId], like a
+   * DOWNLOAD_COMPLETE broadcast would. Not a real broadcast: the receiver only
+   * accepts broadcasts from DownloadManager, so other apps can't fake one.
+   */
+  @Volatile
+  var downloadEndedHandler: ((Long) -> Unit)? = null
+
+  fun reportDownloadEnded(downloadId: Long) {
+    val handler = downloadEndedHandler ?: return
+    // On the main thread, where the receiver runs too
+    android.os.Handler(android.os.Looper.getMainLooper()).post { handler(downloadId) }
   }
 
   fun checkDownloadStatus(downloadId: Long): WritableMap {

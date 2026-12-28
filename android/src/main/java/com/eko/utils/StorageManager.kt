@@ -8,6 +8,7 @@ import com.eko.RNBGDTaskConfig
 import com.eko.RNBGDUploadTaskConfig
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import org.json.JSONObject
 
 /**
  * Manages persistent storage for download and upload configurations.
@@ -23,9 +24,16 @@ class StorageManager(context: Context, private val name: String) {
         private const val KEY_UPLOAD_CONFIGS = "_uploadConfigs"
         private const val KEY_PROGRESS_INTERVAL = "_progressInterval"
         private const val KEY_PROGRESS_MIN_BYTES = "_progressMinBytes"
+        private const val KEY_CANCELLED_DOWNLOADS = "_cancelledDownloads"
+
+        // The notification's Cancel receiver and the module change the cancelled
+        // downloads through StorageManagers of their own, which @Synchronized
+        // doesn't order
+        private val cancelledDownloadsLock = Any()
     }
 
-    private val sharedPreferences: SharedPreferences = context.getSharedPreferences("${name}_prefs", Context.MODE_PRIVATE)
+    private val sharedPreferences: SharedPreferences =
+        context.getSharedPreferences("${name}_prefs", Context.MODE_PRIVATE)
 
     /**
      * Save download ID to config mapping.
@@ -85,11 +93,14 @@ class StorageManager(context: Context, private val name: String) {
      */
     fun loadProgressConfig(): Pair<Long, Long> {
         try {
+            val interval: Long
+            val minBytes: Long
+
             val progressIntervalScope = sharedPreferences.getInt("$name$KEY_PROGRESS_INTERVAL", 0)
-            val interval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else 0L
+            interval = if (progressIntervalScope > 0) progressIntervalScope.toLong() else 0L
 
             val progressMinBytesScope = sharedPreferences.getLong("$name$KEY_PROGRESS_MIN_BYTES", 0)
-            val minBytes = if (progressMinBytesScope > 0) progressMinBytesScope else 0L
+            minBytes = if (progressMinBytesScope > 0) progressMinBytesScope else 0L
 
             return Pair(interval, minBytes)
         } catch (e: Exception) {
@@ -126,6 +137,19 @@ class StorageManager(context: Context, private val name: String) {
     /**
      * Serializable data class for storing paused download information.
      * This is needed because Gson requires explicit serialization for complex types.
+     *
+     * PERSISTENCE MIGRATION INVARIANT — read before adding a field here.
+     * This DTO is written to SharedPreferences by one app version and read back
+     * by the next, so it must stay forward/backward compatible with in-flight downloads
+     * across an app update. Every NEW field MUST:
+     *   1. be nullable (or have a default) so a record written by an older version -
+     *      where the JSON key is simply absent - deserializes instead of failing; and
+     *   2. resolve its legacy meaning explicitly in [toInfo] with `?: <safe default>`,
+     *      never relying on Gson's zero-value default (e.g. `false`/`0`), which is
+     *      usually the wrong choice for an absent key.
+     * See `isAllowedOverMetered` below for the reference pattern, and keep the
+     * runtime<->DTO mapping in the single [toData]/[toInfo] pair so a field is added
+     * in exactly one place.
      */
     data class PausedDownloadInfoData(
         val configId: String,
@@ -134,7 +158,34 @@ class StorageManager(context: Context, private val name: String) {
         val headers: Map<String, String>,
         val bytesDownloaded: Long,
         val bytesTotal: Long,
-        val metadata: String = "{}"
+        val metadata: String = "{}",
+        // Nullable so records persisted by older versions (key absent in JSON)
+        // load as null and fall back to true instead of Gson's default false.
+        val isAllowedOverMetered: Boolean? = null
+    )
+
+    // Single mapping pair between the runtime record and the persisted DTO so a
+    // new field is added in one place instead of once per save/load method
+    private fun Downloader.PausedDownloadInfo.toData() = PausedDownloadInfoData(
+        configId = configId,
+        url = url,
+        destination = destination,
+        headers = headers,
+        bytesDownloaded = bytesDownloaded,
+        bytesTotal = bytesTotal,
+        metadata = metadata,
+        isAllowedOverMetered = isAllowedOverMetered
+    )
+
+    private fun PausedDownloadInfoData.toInfo() = Downloader.PausedDownloadInfo(
+        configId = configId,
+        url = url,
+        destination = destination,
+        headers = headers,
+        bytesDownloaded = bytesDownloaded,
+        bytesTotal = bytesTotal,
+        metadata = metadata,
+        isAllowedOverMetered = isAllowedOverMetered ?: true
     )
 
     /**
@@ -143,17 +194,8 @@ class StorageManager(context: Context, private val name: String) {
     fun savePausedDownloads(pausedDownloads: Map<String, Downloader.PausedDownloadInfo>) {
         try {
             val gson = Gson()
-            val mapCopy = pausedDownloads.mapValues { (_, info) ->
-                PausedDownloadInfoData(
-                    configId = info.configId,
-                    url = info.url,
-                    destination = info.destination,
-                    headers = info.headers,
-                    bytesDownloaded = info.bytesDownloaded,
-                    bytesTotal = info.bytesTotal,
-                    metadata = info.metadata
-                )
-            }
+            // Convert to serializable data class
+            val mapCopy = pausedDownloads.mapValues { (_, info) -> info.toData() }
             val str = gson.toJson(mapCopy)
 
             sharedPreferences.edit()
@@ -176,17 +218,8 @@ class StorageManager(context: Context, private val name: String) {
                 val gson = Gson()
                 val mapType = object : TypeToken<Map<String, PausedDownloadInfoData>>() {}.type
                 val dataMap: Map<String, PausedDownloadInfoData> = gson.fromJson(str, mapType)
-                return dataMap.mapValues { (_, data) ->
-                    Downloader.PausedDownloadInfo(
-                        configId = data.configId,
-                        url = data.url,
-                        destination = data.destination,
-                        headers = data.headers,
-                        bytesDownloaded = data.bytesDownloaded,
-                        bytesTotal = data.bytesTotal,
-                        metadata = data.metadata
-                    )
-                }.toMutableMap()
+                // Convert back to PausedDownloadInfo
+                return dataMap.mapValues { (_, data) -> data.toInfo() }.toMutableMap()
             }
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to load paused downloads: ${e.message}")
@@ -219,17 +252,7 @@ class StorageManager(context: Context, private val name: String) {
     fun saveActiveDownloads(activeDownloads: Map<String, Downloader.PausedDownloadInfo>) {
         try {
             val gson = Gson()
-            val mapCopy = activeDownloads.mapValues { (_, info) ->
-                PausedDownloadInfoData(
-                    configId = info.configId,
-                    url = info.url,
-                    destination = info.destination,
-                    headers = info.headers,
-                    bytesDownloaded = info.bytesDownloaded,
-                    bytesTotal = info.bytesTotal,
-                    metadata = info.metadata
-                )
-            }
+            val mapCopy = activeDownloads.mapValues { (_, info) -> info.toData() }
             val str = gson.toJson(mapCopy)
 
             sharedPreferences.edit()
@@ -251,17 +274,7 @@ class StorageManager(context: Context, private val name: String) {
                 val gson = Gson()
                 val mapType = object : TypeToken<Map<String, PausedDownloadInfoData>>() {}.type
                 val dataMap: Map<String, PausedDownloadInfoData> = gson.fromJson(str, mapType)
-                return dataMap.mapValues { (_, data) ->
-                    Downloader.PausedDownloadInfo(
-                        configId = data.configId,
-                        url = data.url,
-                        destination = data.destination,
-                        headers = data.headers,
-                        bytesDownloaded = data.bytesDownloaded,
-                        bytesTotal = data.bytesTotal,
-                        metadata = data.metadata
-                    )
-                }.toMutableMap()
+                return dataMap.mapValues { (_, data) -> data.toInfo() }.toMutableMap()
             }
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to load active downloads: ${e.message}")
@@ -272,6 +285,9 @@ class StorageManager(context: Context, private val name: String) {
     /**
      * Upsert a single in-progress resumable download recovery snapshot.
      */
+    // Synchronized: download threads save while others remove, and an unguarded
+    // load-modify-save can write back a snapshot another thread just removed
+    @Synchronized
     fun saveActiveDownload(info: Downloader.PausedDownloadInfo) {
         val map = loadActiveDownloads()
         map[info.configId] = info
@@ -281,6 +297,7 @@ class StorageManager(context: Context, private val name: String) {
     /**
      * Remove a single recovery snapshot by config ID.
      */
+    @Synchronized
     fun removeActiveDownload(configId: String) {
         val map = loadActiveDownloads()
         if (map.remove(configId) != null) {
@@ -291,8 +308,64 @@ class StorageManager(context: Context, private val name: String) {
     /**
      * Clear all recovery snapshots.
      */
+    @Synchronized
     fun clearActiveDownloads() {
         saveActiveDownloads(emptyMap())
+    }
+
+    /**
+     * Downloads whose notification Cancel was tapped while the module wasn't up
+     * (see CancelDownloadReceiver), with the metadata each was started with, kept
+     * until JS stops them or starts a new download under the same ID. Stored as
+     * a JSON object of config ID to metadata: org.json needs no keep rule, unlike
+     * a Gson type.
+     */
+    fun loadCancelledDownloads(): Map<String, String> = synchronized(cancelledDownloadsLock) { readCancelledDownloads() }
+
+    fun addCancelledDownload(configId: String, metadata: String = "{}") {
+        synchronized(cancelledDownloadsLock) {
+            val ids = readCancelledDownloads()
+            if (ids[configId] != metadata) {
+                ids[configId] = metadata
+                writeCancelledDownloads(ids)
+            }
+        }
+    }
+
+    /** @return whether a cancel was kept for [configId] */
+    fun removeCancelledDownload(configId: String): Boolean =
+        synchronized(cancelledDownloadsLock) {
+            val ids = readCancelledDownloads()
+            val removed = ids.remove(configId) != null
+            if (removed) writeCancelledDownloads(ids)
+            removed
+        }
+
+    private fun readCancelledDownloads(): MutableMap<String, String> {
+        val ids = mutableMapOf<String, String>()
+        try {
+            val str = sharedPreferences.getString("$name$KEY_CANCELLED_DOWNLOADS", null)
+
+            if (str != null && str.isNotEmpty()) {
+                val json = JSONObject(str)
+                for (configId in json.keys()) ids[configId] = json.optString(configId, "{}")
+            }
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to load cancelled downloads: ${e.message}")
+        }
+        return ids
+    }
+
+    private fun writeCancelledDownloads(ids: Map<String, String>) {
+        try {
+            val str = JSONObject(ids as Map<*, *>).toString()
+
+            sharedPreferences.edit()
+                .putString("$name$KEY_CANCELLED_DOWNLOADS", str)
+                .commit() // Synchronous: the receiver's process can end right after
+        } catch (e: Exception) {
+            RNBackgroundDownloaderModuleImpl.logE(TAG, "Failed to save cancelled downloads: ${e.message}")
+        }
     }
 
     /**

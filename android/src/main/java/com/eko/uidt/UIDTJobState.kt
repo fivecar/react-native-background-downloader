@@ -16,8 +16,13 @@ data class JobState(
     var notificationId: Int,
     val groupId: String = "",
     val groupName: String = "",
+    // Optional per-download notification title (read from metadata.notificationTitle).
+    // When non-empty, overrides both groupName and the config's default downloadTitle.
+    val customTitle: String = "",
     var lastNotifiedProgress: Int = -1,
     var lastNotificationUpdateTime: Long = 0,
+    // When the byte position was last written to disk (see UIDTDownloadJobService.RESUME_SAVE_INTERVAL_MS)
+    var lastResumeSaveTime: Long = 0,
     // Track download progress for summary notification
     @Volatile var bytesDownloaded: Long = 0L,
     @Volatile var bytesTotal: Long = -1L
@@ -37,6 +42,12 @@ enum class NotificationGroupingMode {
 data class NotificationConfig(
     var groupingEnabled: Boolean = false,
     var showNotificationsEnabled: Boolean = false,
+    // Post a "download complete" notification when a download finishes.
+    // Opt-in: it alerts on its own channel, unlike the silent progress one.
+    var showCompletionNotification: Boolean = false,
+    // Add a Cancel button to the progress notification. Opt-in: cancelling
+    // from the shade surfaces in JS as a downloadFailed the app has to handle.
+    var showCancelAction: Boolean = false,
     var mode: NotificationGroupingMode = NotificationGroupingMode.INDIVIDUAL,
     var updateInterval: Long = 500L,
     val texts: MutableMap<String, String> = mutableMapOf(
@@ -45,6 +56,9 @@ data class NotificationConfig(
         "downloadProgress" to "Downloading... {progress}%",
         "downloadPaused" to "Paused",
         "downloadFinished" to "Download complete",
+        "downloadCancel" to "Cancel",
+        "uploadTitle" to "Upload",
+        "uploadProgress" to "Uploading... {progress}%",
         "groupTitle" to "Downloads",
         "groupText" to "{count} download(s) in progress"
     )
@@ -83,7 +97,8 @@ data class GroupProgress(
 object UIDTConstants {
     const val TAG = "UIDTDownloadJobService"
 
-    // Job ID base - we add hash of config ID to make unique job IDs
+    // Start of the job-ID range owned by the library. IDs inside it are handed
+    // out per download by UIDTJobIds.
     const val JOB_ID_BASE = 10000
 
     // PersistableBundle keys
@@ -93,6 +108,7 @@ object UIDTConstants {
     const val KEY_START_BYTE = "start_byte"
     const val KEY_TOTAL_BYTES = "total_bytes"
     const val KEY_METADATA = "metadata"
+    const val KEY_IS_ALLOWED_OVER_METERED = "is_allowed_over_metered"
 
     // Notification channel for UIDT jobs (visible notifications)
     const val NOTIFICATION_CHANNEL_ID = "uidt_download_channel"
@@ -103,6 +119,11 @@ object UIDTConstants {
     // Notification channel for UIDT jobs (ultra-silent for summaryOnly mode)
     const val NOTIFICATION_CHANNEL_ULTRA_SILENT_ID = "uidt_download_channel_ultra_silent"
 
+    // Notification channel for the one-shot "download complete" notification.
+    // Uses IMPORTANCE_DEFAULT so completion is actually surfaced to the user
+    // (the progress channel is IMPORTANCE_LOW and never alerts).
+    const val NOTIFICATION_CHANNEL_FINISHED_ID = "uidt_download_channel_finished"
+
     // Notification group for grouping all download notifications together
     const val NOTIFICATION_GROUP_KEY = "com.eko.DOWNLOAD_GROUP"
 
@@ -111,6 +132,12 @@ object UIDTConstants {
 
     // Base for individual notification IDs
     const val NOTIFICATION_ID_BASE = 20000
+
+    // Base for one-shot "download complete" notification IDs. Kept in a
+    // disjoint range from NOTIFICATION_ID_BASE (which spans 20000..119999 via
+    // hash % 100000) so a finished notification can never collide with another
+    // download's in-progress notification.
+    const val FINISHED_NOTIFICATION_ID_BASE = 200000
 }
 
 /**
@@ -223,6 +250,16 @@ object UIDTJobRegistry {
     fun getJobDownloadState(configId: String): ResumableDownloader.DownloadState? {
         val jobState = activeJobs[configId] ?: return null
         return jobState.resumableDownloader.getState(configId)
+    }
+
+    /**
+     * Read the metered-network permission of an active job from its persisted extras.
+     * Returns null when the job is not active. The extras survive process death, so
+     * this is the source of truth when the module's in-memory map has been lost.
+     */
+    fun getJobIsAllowedOverMetered(configId: String): Boolean? {
+        val jobState = activeJobs[configId] ?: return null
+        return jobState.params.extras.getBoolean(UIDTConstants.KEY_IS_ALLOWED_OVER_METERED, true)
     }
 
     /**
