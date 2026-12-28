@@ -72,7 +72,7 @@ class UnmeteredNetworkGateTest {
             }
         }
         server.start()
-        downloader = ResumableDownloader()
+        downloader = ResumableDownloader(ResumeValidatorStore(ApplicationProvider.getApplicationContext()))
         gate = UnmeteredNetworkGate(context, downloader, object : UnmeteredNetworkGate.Host {
             override fun createGateListener(id: String) = listener
             override fun onGatedTransferStarting() = Unit

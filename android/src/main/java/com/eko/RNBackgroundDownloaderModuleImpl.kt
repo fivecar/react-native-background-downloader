@@ -155,6 +155,15 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
   // recovery snapshots keep the constraint that the download was started with
   private val configIdToIsAllowedOverMetered = mutableMapOf<String, Boolean>()
 
+  /** The metadata a download was started with. */
+  private fun resolveMetadata(configId: String): String =
+    configIdToMetadata[configId]
+      // Not in memory after an app restart, but a job that went on still has it
+      ?: (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+        UIDTDownloadJobService.getJobMetadata(configId)
+      else null)
+      ?: "{}"
+
   /**
    * Resolve the metered-network permission for a download: the in-memory intent
    * recorded at start wins, then the caller-supplied persisted source (UIDT job
@@ -253,7 +262,8 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
       // Clean up all download state
       synchronized(sharedLock) {
-        cleanupDownloadState(id)
+        cleanupDownloadState(id, removePausedState = false)
+        downloader.removePausedState(id, deleteFile = false)
       }
     }
 
@@ -642,7 +652,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
         else null)
         ?: return
       val headers = configIdToHeaders[configId] ?: state.headers
-      val metadata = configIdToMetadata[configId] ?: "{}"
+      val metadata = resolveMetadata(configId)
       // Persisted fallback: the UIDT job extras survive process death for jobs the
       // JobScheduler restarted in a fresh process; the download state carries the
       // flag on the foreground-service path.
@@ -922,13 +932,14 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
           state = downloader.resumableDownloader.getState(configId)
         }
 
+        val metadata = resolveMetadata(configId)
+
         // Pause the download
         val paused = downloader.pauseResumable(configId)
 
         if (paused && state != null) {
           // Save to persistent storage so we can resume after app restart
           val headers = configIdToHeaders[configId] ?: state.headers
-          val metadata = configIdToMetadata[configId] ?: "{}"
 
           downloader.savePausedDownloadState(
             Downloader.PausedDownloadInfo(
@@ -1320,7 +1331,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
 
         val params = Arguments.createMap()
         params.putString("id", configId)
-        params.putString("metadata", configIdToMetadata[configId] ?: "{}")
+        params.putString("metadata", resolveMetadata(configId))
         params.putInt(
           "state",
           if (state.isPaused.get()) DownloadConstants.TASK_SUSPENDED else DownloadConstants.TASK_RUNNING

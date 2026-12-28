@@ -58,7 +58,7 @@ class ResumableDownloadService : Service() {
   private val lastProgressLogTime = ConcurrentHashMap<String, Long>()
 
   // Shared ResumableDownloader instance
-  val resumableDownloader = ResumableDownloader()
+  val resumableDownloader by lazy { ResumableDownloader(ResumeValidatorStore(this)) }
 
   // Enforces isAllowedOverMetered=false on this path (no scheduler to hold the
   // transfer): parks downloads until an unmetered network is available, binds

@@ -432,7 +432,7 @@ setConfig({
 })
 ```
 
-**Note:** This setting only affects iOS. Android's `DownloadManager` manages parallel downloads automatically and does not expose this configuration.
+**Note:** On Android, this only limits the downloads that the library's foreground service runs. `DownloadManager` and `JobScheduler`, which run most of them, have limits of their own. See [Platform Notes](./docs/PLATFORM_NOTES.md#max-parallel-downloads).
 
 #### Cellular/WiFi Restrictions
 
@@ -454,16 +454,16 @@ setConfig({
 
 This is a cross-platform setting that works on both iOS and Android:
 - **iOS**: Sets the `allowsCellularAccess` property on the NSURLSession configuration
-- **Android**: Sets the `isAllowedOverMetered` flag on DownloadManager requests
+- **Android**: Has no effect yet on downloads made with `createDownloadTask()`, which allow metered networks by default. Set `isAllowedOverMetered` per download instead:
 
-**Per-download override (Android only):** On Android, you can override the global cellular setting for individual downloads using the `isAllowedOverMetered` option in `createDownloadTask()`:
+**Per download (Android only):** With `isAllowedOverMetered: false`, a download waits for an unmetered network, stops when it is lost, and carries on when there is one again, also after your app was closed. Note that Android also counts some Wi-Fi networks as metered, e.g. a phone's hotspot.
 
 ```javascript
 const task = createDownloadTask({
   id: 'file123',
   url: 'https://link-to-very.large/file.zip',
   destination: `${directories.documents}/file.zip`,
-  isAllowedOverMetered: true  // This download can use cellular even if global setting is false
+  isAllowedOverMetered: false  // Only over unmetered networks
 })
 ```
 
@@ -817,7 +817,7 @@ For detailed platform-specific information, see **[Platform Notes](./docs/PLATFO
 Key points:
 - **iOS**: Uses `NSURLSession` for true background downloads
 - **Android**: Uses `DownloadManager` + Foreground Services + SharedPreferences
-- **Pause/Resume**: Works on both platforms (Android requires server Range header support)
+- **Pause/Resume**: Works on both platforms (on Android, a resumed download starts over unless the server supports `Range` and identifies the version of the file, see [Platform Notes](./docs/PLATFORM_NOTES.md#pauseresume-implementation))
 
 ## ❓ Troubleshooting
 
@@ -857,7 +857,7 @@ See the [Google Play Console Declaration](#google-play-console-declaration) sect
 <details>
 <summary><strong>TypeToken errors in release builds (Android)</strong></summary>
 
-Add the Proguard rules mentioned in the [Proguard Rules](#proguard-rules) section.
+Update to 4.6.0 or later, which brings the Proguard rules with it.
 </details>
 
 ## 🧪 Example App
@@ -938,6 +938,13 @@ yarn build-plugin
 cd example && yarn install
 yarn ios  # or yarn android
 ```
+
+### Where the code comes from
+
+This is a fork of [kesha-antonov/react-native-background-downloader](https://github.com/kesha-antonov/react-native-background-downloader) without MMKV.
+
+- `ios/` and `src/` are upstream v4.5.6, with this fork's own storage on iOS.
+- `android/` is upstream v5.3.1 (commit `cd7869d8`). It keeps the package name `com.eko`, which upstream changed in v5.0.0, and stores its state in `SharedPreferences`. This fork's own changes are listed in the [changelog](./CHANGELOG.md).
 
 ## 👥 Authors
 

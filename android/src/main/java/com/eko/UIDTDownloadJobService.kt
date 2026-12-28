@@ -85,6 +85,9 @@ open class UIDTDownloadJobService : JobService() {
          */
         fun getJobIsAllowedOverMetered(configId: String): Boolean? = UIDTJobRegistry.getJobIsAllowedOverMetered(configId)
 
+        /** The metadata of an active job, or null when there is none. */
+        fun getJobMetadata(configId: String): String? = UIDTJobRegistry.getJobMetadata(configId)
+
         /**
          * Pause an active UIDT download.
          */
@@ -268,7 +271,7 @@ open class UIDTDownloadJobService : JobService() {
         acquireWakeLock()
 
         // Create ResumableDownloader for this job
-        val resumableDownloader = ResumableDownloader()
+        val resumableDownloader = ResumableDownloader(ResumeValidatorStore(this))
 
         // Unmark group as finalized if it was previously (in case of new batch with same groupId)
         if (groupId.isNotEmpty()) {
@@ -344,6 +347,16 @@ open class UIDTDownloadJobService : JobService() {
 
         // Return true to reschedule the job if it was stopped by system
         return true
+    }
+
+    /**
+     * The job goes on with another network, e.g. mobile data after Wi-Fi was lost. The transfer
+     * stays on the old one until that breaks, and its next attempt uses the new one.
+     */
+    override fun onNetworkChanged(params: JobParameters) {
+        val configId = params.extras.getString(UIDTConstants.KEY_DOWNLOAD_ID) ?: return
+        RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "onNetworkChanged called for $configId: ${params.network}")
+        UIDTJobRegistry.getJobDownloadState(configId)?.network = params.network
     }
 
     private fun createJobListener(

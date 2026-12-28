@@ -252,6 +252,10 @@ object UIDTJobRegistry {
         return jobState.resumableDownloader.getState(configId)
     }
 
+    /** The metadata of an active job, from its persisted extras like [getJobIsAllowedOverMetered]. */
+    fun getJobMetadata(configId: String): String? =
+        activeJobs[configId]?.params?.extras?.getString(UIDTConstants.KEY_METADATA)
+
     /**
      * Read the metered-network permission of an active job from its persisted extras.
      * Returns null when the job is not active. The extras survive process death, so

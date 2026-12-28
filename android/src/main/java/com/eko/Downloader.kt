@@ -80,7 +80,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
 
   // Expose resumableDownloader for compatibility (delegates to service)
   // Cache a fallback instance to avoid creating new instances on every access when service is null
-  private val fallbackResumableDownloader: ResumableDownloader by lazy { ResumableDownloader() }
+  private val fallbackResumableDownloader: ResumableDownloader by lazy { ResumableDownloader(ResumeValidatorStore(context)) }
   val resumableDownloader: ResumableDownloader
     get() = downloadService?.resumableDownloader ?: fallbackResumableDownloader
 
@@ -102,6 +102,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
   )
 
   init {
+    ResumeValidatorStore(context).removeOrphans()
     bindToService()
     // Load persisted paused downloads
     storageManager?.let {
@@ -681,15 +682,18 @@ class Downloader(private val context: Context, private val storageManager: com.e
 
   /**
    * Remove paused state for a config ID and clean up partially downloaded files.
+   *
+   * @param deleteFile false for a download that has completed: after a JS reload, it can also be
+   *        tracked as paused, and its file isn't partial
    */
-  fun removePausedState(configId: String) {
+  fun removePausedState(configId: String, deleteFile: Boolean = true) {
     val pausedInfo = pausedDownloads.remove(configId)
     if (pausedInfo != null) {
       // Persist the removal
       savePausedDownloads()
 
       val destFile = File(pausedInfo.destination)
-      if (destFile.exists()) {
+      if (deleteFile && destFile.exists()) {
         destFile.delete()
       }
     }

@@ -20,13 +20,19 @@ object NetworkRequestUtils {
      * networks (e.g. Proton VPN, full-tunnel VPNs) are accepted. Without this,
      * only non-VPN networks are considered; a kill-switch VPN blocks that
      * traffic and the transfer never starts.
+     *
+     * @param requireValidated whether Android must have reached the internet over the
+     *        network. Not for JobScheduler, which looks after that itself.
      */
-    fun internetRequest(requireUnmetered: Boolean): NetworkRequest {
+    fun internetRequest(requireUnmetered: Boolean, requireValidated: Boolean = false): NetworkRequest {
         val builder = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         if (requireUnmetered) {
             builder.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        }
+        if (requireValidated) {
+            builder.addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         }
         return builder.build()
     }

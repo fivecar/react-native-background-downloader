@@ -1,6 +1,6 @@
 {
   "name": "@fivecar/react-native-background-downloader",
-  "version": "4.5.6",
+  "version": "4.6.0",
   "description": "A library for React-Native to help you download large files on iOS and Android both in the foreground and most importantly in the background.",
   "keywords": [
     "react-native",
@@ -50,7 +50,10 @@
     "lib/",
     "ios/",
     "android/build.gradle",
+    "android/consumer-rules.pro",
     "android/src/",
+    "!android/src/test/",
+    "!android/src/androidTest/",
     "plugin/build/"
   ],
   "scripts": {
@@ -62,7 +65,8 @@
     "prepublishOnly": "npm run build-plugin && npm run build && npm run typecheck && jest && npm run lint",
     "build-plugin": "tsc plugin/src/index.ts --outDir plugin/build --target ES2018 --module commonjs --declaration --esModuleInterop --strict --skipLibCheck",
     "release": "npm publish",
-    "test": "jest"
+    "test": "jest",
+    "test:android": "cd example/android && ./gradlew :fivecar_react-native-background-downloader:testDebugUnitTest"
   },
   "lint-staged": {
     "*.js": "eslint --cache"

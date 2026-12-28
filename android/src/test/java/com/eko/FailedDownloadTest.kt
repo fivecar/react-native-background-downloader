@@ -49,7 +49,7 @@ class FailedDownloadTest {
         jobScheduler.cancelAll()
     }
 
-    private fun start(id: String) = module.download(
+    private fun start(id: String, module: RNBackgroundDownloaderModuleImpl = this.module) = module.download(
         JavaOnlyMap.of(
             "id", id,
             "url", "https://example.com/file",
@@ -107,6 +107,22 @@ class FailedDownloadTest {
         val task = existingTasks().getValue("a")
         assertEquals(400.0, task.getDouble("bytesDownloaded"), 0.0)
         assertEquals(METADATA, task.getString("metadata"))
+    }
+
+    @Test
+    fun `a finished download keeps its file even if it's also tracked as paused`() {
+        // As after a JS reload, when the foreground service is still at it
+        start("a")
+        receive("a", 400)
+        val snapshot = storage.loadActiveDownloads().getValue("a")
+        storage.savePausedDownloads(mapOf("a" to snapshot))
+        val reloaded = RNBackgroundDownloaderModuleImpl(BridgeReactContext(context))
+        start("b", reloaded)
+
+        UIDTJobRegistry.downloadListener!!.onComplete("a", file.path, 1000, 1000)
+
+        assertTrue(file.exists())
+        assertTrue(storage.loadPausedDownloads().isEmpty())
     }
 
     @Test

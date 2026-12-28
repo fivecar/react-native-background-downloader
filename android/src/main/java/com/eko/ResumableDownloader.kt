@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong
  * A resumable downloader that supports pause/resume functionality using HTTP Range headers.
  * This is used as a fallback when the standard DownloadManager doesn't support pause/resume.
  */
-class ResumableDownloader {
+class ResumableDownloader(private val validators: ResumeValidatorStore) {
 
   // How long a transfer may stall before it's retried, and the waits before each retry;
   // shorter in tests
@@ -24,6 +24,7 @@ class ResumableDownloader {
 
   companion object {
     private const val TAG = "ResumableDownloader"
+    private const val HTTP_RANGE_NOT_SATISFIABLE = 416
 
     @Volatile
     private var maxConcurrentTransfers = DownloadConstants.DEFAULT_MAX_PARALLEL_DOWNLOADS
@@ -56,7 +57,8 @@ class ResumableDownloader {
     @Volatile var connection: HttpURLConnection? = null,
     @Volatile var inputStream: InputStream? = null,
     var hasReportedBegin: Boolean = false,
-    // Session counter to detect stale threads after pause/resume
+    // Session counter to detect stale threads after pause/resume. Its lock guards the
+    // partial file, see ifCurrentSession
     val sessionId: AtomicLong = AtomicLong(0),
     // Whether this download may transfer over metered networks
     val isAllowedOverMetered: Boolean = true,
@@ -227,7 +229,7 @@ class ResumableDownloader {
     if (existingState != null) {
       RNBackgroundDownloaderModuleImpl.logD(TAG, "Cancelling existing download before starting new one: $id")
       existingState.isCancelled.set(true)
-      existingState.sessionId.incrementAndGet()
+      invalidateSession(existingState)
       try {
         existingState.inputStream?.close()
         existingState.connection?.disconnect()
@@ -285,7 +287,7 @@ class ResumableDownloader {
     val state = activeDownloads[id] ?: return false
 
     // Increment session ID FIRST to invalidate current thread
-    val newSessionId = state.sessionId.incrementAndGet()
+    val newSessionId = invalidateSession(state)
     state.isPaused.set(true)
 
     // A download still waiting for a concurrency slot has no thread to stop, and
@@ -336,7 +338,7 @@ class ResumableDownloader {
     RNBackgroundDownloaderModuleImpl.logD(TAG, "Cancelling download: $id")
 
     // Increment session ID to invalidate any running threads immediately
-    state.sessionId.incrementAndGet()
+    invalidateSession(state)
 
     // Set cancelled flag
     state.isCancelled.set(true)
@@ -373,11 +375,35 @@ class ResumableDownloader {
       }
     }
 
+    validators.remove(state.destination)
+
     // Remove from active downloads after setting cancelled flag
     activeDownloads.remove(id)
     RNBackgroundDownloaderModuleImpl.logD(TAG, "Download cancelled and removed: $id")
     return true
   }
+
+  /** Once this has returned, the transfer that was running no longer touches the file. */
+  private fun invalidateSession(state: DownloadState): Long =
+    synchronized(state.sessionId) { state.sessionId.incrementAndGet() }
+
+  /**
+   * Runs [block], which changes the partial file or its validator, unless this transfer has been
+   * paused, cancelled or replaced. Without the lock, a transfer that was paused between its last
+   * check and its write could still write into the file of the one that replaced it.
+   *
+   * @return whether the block ran
+   */
+  private inline fun ifCurrentSession(state: DownloadState, sessionId: Long, block: () -> Unit): Boolean =
+    synchronized(state.sessionId) {
+      val isCurrent = state.sessionId.get() == sessionId && !state.isCancelled.get()
+      if (isCurrent) block()
+      isCurrent
+    }
+
+  /** The result of a transfer that ends because [ifCurrentSession] said so. */
+  private fun endedResult(state: DownloadState): DownloadResult =
+    if (state.isCancelled.get()) DownloadResult.Cancelled(state.id) else DownloadResult.SessionInvalidated(state.id)
 
   fun getState(id: String): DownloadState? = activeDownloads[id]
 
@@ -400,25 +426,29 @@ class ResumableDownloader {
     // A transfer the network cut off continues from the partial file after a short wait,
     // as DownloadManager and iOS do, instead of failing the download
     var retries = 0
+    var mostBytes = 0L
     while (result is DownloadResult.Error && result.isNetworkFailure) {
       // A redirect replaces the state
       val current = activeDownloads[state.id] ?: state
-      val bytesBefore = current.bytesDownloaded.get()
+      // Compared with every attempt so far: one that has to start over can get less far than
+      // the one before, and would otherwise be retried without end
+      val bytes = current.bytesDownloaded.get()
+      if (bytes > mostBytes) {
+        mostBytes = bytes
+        retries = 0
+      }
       if (retries >= networkRetryDelaysMs.size) {
         RNBackgroundDownloaderModuleImpl.logE(TAG, "Download error after $retries retries: ${result.message}")
         listener.onError(result.id, result.message, result.errorCode)
         return
       }
-      RNBackgroundDownloaderModuleImpl.logW(TAG, "Network failure for ${state.id} (${result.message}), retry ${retries + 1} at $bytesBefore bytes")
+      RNBackgroundDownloaderModuleImpl.logW(TAG, "Network failure for ${state.id} (${result.message}), retry ${retries + 1} at $bytes bytes")
       if (!waitBeforeRetry(current, expectedSessionId, networkRetryDelaysMs[retries])) {
         RNBackgroundDownloaderModuleImpl.logD(TAG, "Retry abandoned, download paused or cancelled: ${state.id}")
         return
       }
-      // The file holds exactly what was received; continue from there
-      current.bytesDownloaded.set(File(current.destination).let { if (it.exists()) it.length() else 0L })
       result = executeDownload(current, listener, expectedSessionId)
-      val progressed = (activeDownloads[state.id] ?: current).bytesDownloaded.get() > bytesBefore
-      retries = if (progressed) 0 else retries + 1
+      retries++
     }
 
     // Handle the result by notifying the listener
@@ -523,11 +553,21 @@ class ResumableDownloader {
         connection.setRequestProperty(key, value)
       }
 
-      // Add Range header for resuming
-      val startByte = state.bytesDownloaded.get()
-      if (startByte > 0) {
+      // Resume only if we know which version of the file the partial download holds.
+      // If-Range makes the server send the whole file when it has another one now.
+      val destFile = File(state.destination)
+      val validator = validators.load(state.destination)
+      val startByte = if (validator != null) minOf(state.bytesDownloaded.get(), destFile.length()) else 0L
+      if (validator != null && startByte > 0) {
         connection.setRequestProperty("Range", "bytes=$startByte-")
+        connection.setRequestProperty("If-Range", validator.value)
+        state.bytesTotal = validator.bytesTotal
         RNBackgroundDownloaderModuleImpl.logD(TAG, "Resuming from byte: $startByte")
+      } else if (state.bytesDownloaded.get() > 0) {
+        RNBackgroundDownloaderModuleImpl.logD(TAG, "Can't resume ${state.id} safely, starting from beginning")
+      }
+      if (!ifCurrentSession(state, expectedSessionId) { state.bytesDownloaded.set(startByte) }) {
+        return endedResult(state)
       }
 
       val responseCode = connection.responseCode
@@ -535,13 +575,13 @@ class ResumableDownloader {
       // Handle response
       when (responseCode) {
         HttpURLConnection.HTTP_OK -> {
-          // Full content - server doesn't support Range or this is a fresh download
+          // Full content - a fresh download, or the server has another version of the
+          // file than our partial one, or it doesn't support Range
           state.bytesTotal = connection.contentLengthLong
 
           // If we were trying to resume but server sent full content, reset
           if (startByte > 0) {
-            RNBackgroundDownloaderModuleImpl.logW(TAG, "Server doesn't support Range headers, starting from beginning")
-            state.bytesDownloaded.set(0)
+            RNBackgroundDownloaderModuleImpl.logW(TAG, "Server sent the whole file, starting from beginning")
           }
 
           // Collect headers
@@ -554,6 +594,11 @@ class ResumableDownloader {
         }
         HttpURLConnection.HTTP_PARTIAL -> {
           // Partial content - resuming supported
+          if (validator != null && startByte > 0 && !validator.matchesPartialResponse(connection, startByte)) {
+            RNBackgroundDownloaderModuleImpl.logW(TAG, "Server resumed ${state.id} with another version of the file, starting from beginning")
+            return restartFromBeginning(state, listener, expectedSessionId, connection, redirectsLeft)
+          }
+
           val contentRange = connection.getHeaderField("Content-Range")
           if (contentRange != null) {
             // Format: bytes start-end/total
@@ -608,17 +653,21 @@ class ResumableDownloader {
           activeDownloads[state.id] = newState
           return executeDownload(newState, listener, expectedSessionId, redirectsLeft - 1)
         }
-        416 -> {
+        HTTP_RANGE_NOT_SATISFIABLE -> {
           // Range Not Satisfiable - file might be complete or server doesn't support ranges
           RNBackgroundDownloaderModuleImpl.logW(TAG, "Range not satisfiable for ${state.id}, checking if complete")
 
           // The download might already be complete
-          val destFile = File(state.destination)
           if (destFile.exists() && state.bytesTotal > 0 && destFile.length() >= state.bytesTotal) {
             // File is complete
+            validators.remove(state.destination)
             activeDownloads.remove(state.id)
             listener.onComplete(state.id, state.destination, state.bytesTotal, state.bytesTotal)
             return DownloadResult.Success(state.id, state.destination, state.bytesTotal, state.bytesTotal)
+          }
+
+          if (startByte > 0) {
+            return restartFromBeginning(state, listener, expectedSessionId, connection, redirectsLeft)
           }
 
           val error = DownloadResult.httpError(state.id, responseCode, "Range not satisfiable")
@@ -645,8 +694,6 @@ class ResumableDownloader {
         return DownloadResult.Cancelled(state.id)
       }
 
-      val destFile = File(state.destination)
-
       // Create parent directories if needed
       val parentDir = destFile.parentFile
       if (parentDir != null && !parentDir.exists()) {
@@ -657,7 +704,19 @@ class ResumableDownloader {
 
       // Open in append mode if resuming
       val shouldAppend = startByte > 0 && responseCode == HttpURLConnection.HTTP_PARTIAL
-      outputStream = FileOutputStream(destFile, shouldAppend)
+      val isOpened = ifCurrentSession(state, expectedSessionId) {
+        outputStream = FileOutputStream(destFile, shouldAppend)
+        if (shouldAppend) {
+          // A stopped transfer can have written bytes it didn't get to count
+          outputStream!!.channel.truncate(startByte)
+        } else {
+          state.bytesDownloaded.set(0)
+          // Only after the old partial is gone, so that it can't end up with this validator
+          validators.save(state.destination, ResumeValidator.fromResponse(connection))
+        }
+      }
+      if (!isOpened) return endedResult(state)
+      val output = outputStream!!
 
       val buffer = ByteArray(DownloadConstants.BUFFER_SIZE)
       var bytesRead: Int
@@ -674,7 +733,7 @@ class ResumableDownloader {
         }
         if (state.isPaused.get()) {
           RNBackgroundDownloaderModuleImpl.logD(TAG, "Download paused: ${state.id}")
-          outputStream.flush()
+          output.flush()
           return DownloadResult.Paused(state.id, state.bytesDownloaded.get(), state.bytesTotal)
         }
 
@@ -682,18 +741,13 @@ class ResumableDownloader {
         bytesRead = inputStream.read(buffer)
         if (bytesRead == -1) break
 
-        // Check termination conditions again after read (read may block for a while)
-        if (state.sessionId.get() != expectedSessionId) {
-          RNBackgroundDownloaderModuleImpl.logD(TAG, "Session invalidated (after read): ${state.id}")
-          return DownloadResult.SessionInvalidated(state.id)
+        // Check again after the read, which may have blocked for a while
+        val isWritten = ifCurrentSession(state, expectedSessionId) {
+          output.write(buffer, 0, bytesRead)
+          state.bytesDownloaded.addAndGet(bytesRead.toLong())
         }
-        if (state.isCancelled.get()) {
-          RNBackgroundDownloaderModuleImpl.logD(TAG, "Download cancelled (after read): ${state.id}")
-          return DownloadResult.Cancelled(state.id)
-        }
-
-        outputStream.write(buffer, 0, bytesRead)
-        val newTotal = state.bytesDownloaded.addAndGet(bytesRead.toLong())
+        if (!isWritten) return endedResult(state)
+        val newTotal = state.bytesDownloaded.get()
 
         // Only report progress if session is still valid
         if (state.sessionId.get() == expectedSessionId && !state.isCancelled.get()) {
@@ -711,7 +765,7 @@ class ResumableDownloader {
         return DownloadResult.Cancelled(state.id)
       }
 
-      outputStream.flush()
+      output.flush()
 
       // Download complete - file is already at destination
       val bytesDownloaded = state.bytesDownloaded.get()
@@ -727,6 +781,7 @@ class ResumableDownloader {
         )
       }
 
+      validators.remove(state.destination)
       activeDownloads.remove(state.id)
       listener.onComplete(state.id, state.destination, bytesDownloaded, bytesTotal)
       return DownloadResult.Success(state.id, state.destination, bytesDownloaded, bytesTotal)
@@ -790,6 +845,22 @@ class ResumableDownloader {
         RNBackgroundDownloaderModuleImpl.logW(TAG, "Error closing streams: ${e.message}")
       }
     }
+  }
+
+  /**
+   * Gives up on the partial file and downloads the whole one. Without a validator the next
+   * request asks for no range, so this can't repeat.
+   */
+  private fun restartFromBeginning(
+    state: DownloadState,
+    listener: DownloadListener,
+    expectedSessionId: Long,
+    connection: HttpURLConnection,
+    redirectsLeft: Int
+  ): DownloadResult {
+    connection.disconnect()
+    val isCurrent = ifCurrentSession(state, expectedSessionId) { validators.remove(state.destination) }
+    return if (isCurrent) executeDownload(state, listener, expectedSessionId, redirectsLeft) else endedResult(state)
   }
 
   private fun DownloadState.copyWithUrl(url: String, headers: Map<String, String>): DownloadState {

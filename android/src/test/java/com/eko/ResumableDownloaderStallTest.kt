@@ -1,5 +1,6 @@
 package com.eko
 
+import androidx.test.core.app.ApplicationProvider
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -80,6 +81,7 @@ class ResumableDownloaderStallTest {
                     return MockResponse()
                         .setHeader("Content-Length", body.size.toString())
                         .setHeader("Accept-Ranges", "bytes")
+                        .setHeader("ETag", "\"v1\"")
                         .setBody(okio.Buffer().write(body))
                         .firstResponse()
                 }
@@ -95,7 +97,7 @@ class ResumableDownloaderStallTest {
 
     private fun download(id: String): File {
         val destination = File(tempFolder.root, id)
-        ResumableDownloader().apply {
+        ResumableDownloader(ResumeValidatorStore(ApplicationProvider.getApplicationContext())).apply {
             readTimeoutMs = 300
             networkRetryDelaysMs = longArrayOf(10, 10, 10)
         }.startDownload(
@@ -147,8 +149,31 @@ class ResumableDownloaderStallTest {
     }
 
     @Test
+    fun `attempts that have to start over aren't repeated without end`() {
+        // No ETag, so every attempt starts from 0. Each gets further than the one before it only
+        // now and then, never further than the first
+        val lengths = listOf(150_000, 50_000, 100_000).iterator()
+        var requests = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requests++
+                val length = if (lengths.hasNext()) lengths.next() else 50_000 + 1_000 * requests
+                return MockResponse()
+                    .setBody(okio.Buffer().write(body, 0, length))
+                    .setHeader("Content-Length", body.size.toString())
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+            }
+        }
+
+        download("restarting")
+
+        assertFalse(completed)
+        assertEquals("the first attempt and three retries", 4, requests)
+    }
+
+    @Test
     fun `a connection lost before the response headers is a network failure`() {
-        val downloader = ResumableDownloader()
+        val downloader = ResumableDownloader(ResumeValidatorStore(ApplicationProvider.getApplicationContext()))
         // What Android's HttpURLConnection throws then; the JVM's own throws a SocketException
         val lost = IOException("unexpected end of stream on com.android.okhttp.Address@0", EOFException("\\n not found"))
 

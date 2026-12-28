@@ -1,5 +1,6 @@
 package com.eko
 
+import androidx.test.core.app.ApplicationProvider
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -59,7 +60,7 @@ class ResumableDownloaderRedirectTest {
     fun `a redirect to a non-http scheme fails with the redirect status`() {
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "ftp://example.com/file"))
 
-        ResumableDownloader().apply {
+        ResumableDownloader(ResumeValidatorStore(ApplicationProvider.getApplicationContext())).apply {
             networkRetryDelaysMs = longArrayOf(10)
         }.startDownload(
             id = "ftp",

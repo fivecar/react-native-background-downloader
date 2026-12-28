@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.eko.utils.StorageManager
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -74,5 +75,28 @@ class DownloaderRecoveryTest {
 
         assertTrue(downloader.getAllPausedDownloads().containsKey("unknown-size"))
         assertTrue(downloader.takeFinishedDownloads().isEmpty())
+    }
+
+    @Test
+    fun `downloads saved by v4_5_6 are recovered as paused`() {
+        val name = "upgrade-${UUID.randomUUID()}"
+        val partial = tempFolder.newFile("old").apply { writeBytes(ByteArray(40)) }
+        val record = """{"configId":"ID","url":"https://example.com/file","destination":"${partial.path}",
+            "headers":{"Authorization":"token"},"bytesDownloaded":30,"bytesTotal":100,"metadata":"{\"a\":1}"}"""
+        context.getSharedPreferences("${name}_prefs", Context.MODE_PRIVATE).edit()
+            .putString("${name}_pausedDownloads", """{"paused":${record.replace("ID", "paused")}}""")
+            .putString("${name}_activeDownloads", """{"running":${record.replace("ID", "running")}}""")
+            .commit()
+
+        val recovered = Downloader(context, StorageManager(context, name)).getAllPausedDownloads()
+
+        assertEquals(setOf("paused", "running"), recovered.keys)
+        recovered.values.forEach {
+            assertEquals(mapOf("Authorization" to "token"), it.headers)
+            assertEquals("""{"a":1}""", it.metadata)
+            assertTrue(it.isAllowedOverMetered)
+        }
+        // They start over, since v4.5.6 didn't save which version of the file they hold
+        assertNull(ResumeValidatorStore(context).load(partial.path))
     }
 }

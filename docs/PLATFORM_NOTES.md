@@ -48,11 +48,39 @@ See the [Updating headers on paused downloads](../README.md#-usage) section in t
 
 ### Pause/Resume Implementation
 
-Pause/resume on Android uses HTTP Range headers. The server must support range requests for resume to work correctly. If the server doesn't support it, the download will restart from the beginning.
+Pause/resume on Android uses HTTP Range headers. A file never ends up with bytes of two versions: the library remembers the file's strong `ETag`, or else its `Last-Modified` date, sends it as `If-Range`, and checks the answer. The download restarts from the beginning if
 
-### Android 16+ Support
+- the file has changed on the server since,
+- the server sends neither header, or no `Content-Length`, or
+- the server doesn't support range requests.
 
-Downloads are automatically marked as user-initiated data transfers on Android 16+ (API 36) to prevent being killed due to thermal throttling.
+Servers that build each response anew, e.g. to insert ads, often fall under the first two. The same rules apply when the library continues a download by itself: after a lost connection, and when the system stops a download and starts it again, e.g. because Wi-Fi was lost.
+
+After a lost connection, the library tries again up to 5 times (after 1, 2, 4, 8 and 15 seconds), and counts from the start again whenever an attempt gets further than all before it. Then the download fails.
+
+### Which mechanism runs a download
+
+Android has three of them, and the library picks per download:
+
+| Android version | Mechanism | Notes |
+| --- | --- | --- |
+| 16+ (API 36) | UIDT job | `DownloadManager` rejects app-specific external paths there |
+| 14-15 (API 34-35) | UIDT job, falling back to `DownloadManager` | The job can only be scheduled while the app is visible, so a download started from the background runs through `DownloadManager` instead |
+| 13 and below | `DownloadManager`, falling back to the foreground service | The service also takes over when `DownloadManager` refuses the destination path |
+
+A UIDT job is not subject to App Standby quotas, keeps running when the app is backgrounded, and is the only path where the library manages the download's notification - so notification grouping, the completion notification, the Cancel action and per-download titles apply to downloads that run as jobs. A download that resumes after a pause always resumes as a UIDT job on Android 14+, whichever mechanism started it.
+
+### Max Parallel Downloads
+
+You can configure the maximum number of simultaneous connections per host using `setConfig({ maxParallelDownloads: 8 })`. Default is 4.
+
+### Many concurrent downloads (Android 14+)
+
+Each download on Android 14+ is scheduled as its own `JobScheduler` job, and Android allows an app at most 150 pending jobs across the whole process - a quota shared with WorkManager and any other library that schedules jobs. When a batch of downloads would exhaust it, the library keeps headroom for the rest of the app and routes the remaining downloads through the foreground service instead, which has no such limit on Android 14. On Android 15 and later, the system allows that service 6 hours a day in the background and ends the app's process after that. Those downloads still run; they just don't get a user-initiated data transfer job's scheduling privileges. If you regularly start hundreds of downloads at once, queue them in your app rather than starting them all at the same time.
+
+### Uploads in the background (Android 14+)
+
+Android cuts an app's network a few seconds after it leaves the foreground. Each upload therefore gets a user-initiated data transfer job, which keeps the network up until the upload has ended and you have called `completeHandler(id)`, or for 25 seconds after its end at the latest. Call it in both `done` and `error`, as on iOS.
 
 ### Foreground Service
 
@@ -98,14 +126,7 @@ The library uses Foreground Service permissions. When publishing to Google Play:
 
 ## Proguard Rules
 
-If you encounter `TypeToken` errors in release builds, add the following to your `android/app/proguard-rules.pro`:
-
-```proguard
--keep class com.eko.RNBGDTaskConfig { *; }
--keepattributes Signature
--keep class com.google.gson.reflect.TypeToken { *; }
--keep class * extends com.google.gson.reflect.TypeToken
-```
+The library brings its own rules (`android/consumer-rules.pro`), so your app needs none.
 
 ---
 
@@ -128,4 +149,4 @@ See the [Google Play Console Declaration](#google-play-console-declaration) sect
 
 ### TypeToken errors in release builds (Android)
 
-Add the Proguard rules mentioned in the [Proguard Rules](#proguard-rules) section above.
+Update the library to 4.6.0 or later, which brings the [Proguard rules](#proguard-rules) with it.

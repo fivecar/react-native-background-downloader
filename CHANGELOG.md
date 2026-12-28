@@ -1,5 +1,33 @@
 # Changelog
 
+## v4.6.0
+
+Android only. iOS and the JavaScript API are the same as in v4.5.6.
+
+`android/` is now that of upstream v5.3.1 ([cd7869d8](https://github.com/kesha-antonov/react-native-background-downloader/commit/cd7869d8)), with everything upstream has fixed and hardened there since v4.5.6 ([upstream changelog](https://github.com/kesha-antonov/react-native-background-downloader/blob/cd7869d8/CHANGELOG.md)). Thanks to [Kesha Antonov](https://github.com/kesha-antonov) and all contributors. The package name stays `com.eko`, state is stored in `SharedPreferences` without MMKV, and features that need upstream's newer JavaScript API aren't available here.
+
+### What changes for your app
+
+- **`isAllowedOverMetered: false` now works for every download.** It was ignored unless `DownloadManager` ran the download, so not on Android 16 and later, not after a pause, and not for files in the app's internal storage. Such downloads now wait for an unmetered network, stop when it's lost, and carry on when there is one again, also after your app was closed.
+- **A resumed download starts over if the server can't confirm that the file is still the same.** See below.
+- On Android 14 and 15, new downloads run as user-initiated jobs, as on 16. `DownloadManager` is the fallback.
+- A lost connection is retried before the download fails. A failed download keeps its partial file, and `getExistingDownloadTasks()` returns it as paused after a restart; call `stop()` to discard it.
+- `setConfig({ maxParallelDownloads })` also limits what the library's foreground service runs at once on Android.
+- Downloads that v4.5.6 started or paused are still there after the update, with their headers and metadata. They start over from the beginning when they continue, since v4.5.6 didn't save which version of the file they hold.
+- Proguard rules come with the library.
+
+### Fixes on top of upstream
+
+- **A resumed download could hold bytes of two versions of a file**, and was still reported as done. A resume asked for the rest of the file by position alone and appended whatever came back, even if the file had changed on the server meanwhile (a new version, or content that differs per request, such as inserted ads). The library now remembers the file's strong `ETag`, or else its `Last-Modified` date, and sends it as `If-Range`. It also checks that the answer continues the same file, since some servers ignore `If-Range`. If that isn't certain, the download starts over.
+- A transfer that was paused or replaced at the wrong moment could still write into the file afterwards.
+- A download that starts over reports its progress again from the start.
+- Android 14 and later: a download that may use mobile data goes on with it when Wi-Fi is lost, instead of trying the lost network until it fails.
+- Android 13 and earlier: a download that waits for an unmetered network no longer starts on Wi-Fi without working internet, such as one with a login page.
+- Stopping a download that had no job could cancel another one's.
+- Stopping a download that waits for a network deletes its partial file.
+- After a JS reload, a finished download could lose its file.
+- After a restart of the app, a running download could lose its metadata.
+
 ## v4.5.6
 
 ### 🐛 Bug Fixes

@@ -64,12 +64,12 @@ internal object UIDTJobIds {
     }
 
     /**
-     * The ID to cancel for a download. With the pending jobs unreadable we fall
-     * back to the legacy ID: cancelling an ID that holds no job is a no-op, and
-     * for a download that never collided it is the right one.
+     * The ID to cancel for a download, or null if it holds no job. With the
+     * pending jobs unreadable we fall back to the legacy ID, the right one for a
+     * download that never collided. Otherwise that ID can be another download's.
      */
-    fun jobIdToCancel(configId: String, pendingJobs: List<JobInfo>?): Int =
-        jobIdFor(configId, pendingJobs) ?: legacyJobIdFor(configId)
+    fun jobIdToCancel(configId: String, pendingJobs: List<JobInfo>?): Int? =
+        jobIdFor(configId, pendingJobs) ?: if (pendingJobs == null) legacyJobIdFor(configId) else null
 
     /**
      * Reserve the ID to schedule a download under, or null when every ID in the

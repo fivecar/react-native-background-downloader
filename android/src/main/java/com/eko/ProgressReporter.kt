@@ -69,12 +69,18 @@ class ProgressReporter(
      * @param bytesTotal Total bytes to download (-1 if unknown)
      */
     fun reportProgress(configId: String, bytesDownloaded: Long, bytesTotal: Long) {
-        val prevPercent = configIdToPercent[configId] ?: 0.0
-        val prevBytes = configIdToLastBytes[configId] ?: 0L
+        var prevPercent = configIdToPercent[configId] ?: 0.0
+        var prevBytes = configIdToLastBytes[configId] ?: 0L
 
         // For unknown total (-1), use 0 for percent calculation
         val effectiveTotal = if (bytesTotal > 0) bytesTotal else 0L
         val percent = if (effectiveTotal > 0) bytesDownloaded.toDouble() / effectiveTotal else 0.0
+
+        // A resumed download that had to start from the beginning reports from there again
+        if (percent < prevPercent || bytesDownloaded < prevBytes) {
+            prevPercent = 0.0
+            prevBytes = 0L
+        }
 
         // Check if we should report progress based on percentage OR bytes threshold
         val percentThresholdMet = effectiveTotal > 0 &&

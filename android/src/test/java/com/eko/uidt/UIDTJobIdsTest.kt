@@ -136,6 +136,14 @@ class UIDTJobIdsTest {
     }
 
     @Test
+    fun `cancelling a download without a job leaves the job on its legacy ID alone`() {
+        val legacy = UIDTConstants.JOB_ID_BASE + (colliding.first.hashCode() and 0x7FFFFFFF) % 10000
+        val jobs = listOf(downloadJob(legacy, colliding.second))
+
+        assertNull(UIDTJobIds.jobIdToCancel(colliding.first, jobs))
+    }
+
+    @Test
     fun `cancelling uses the live job's ID when it is known`() {
         val jobs = listOf(downloadJob(17777, "a"))
 

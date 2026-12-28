@@ -71,7 +71,7 @@ Download a file to destination.
 | `headers`     | Record<string, string \| null> |           |    All    | Custom headers to add to the download request. These are merged with the headers given in `setConfig({ headers: { ... } })`. Headers with null values will be removed |
 | `maxRedirects` | Number |          |  Android  | Maximum number of redirects to follow before passing URL to DownloadManager. If not specified or 0, no redirect resolution is performed. Helps avoid ERROR_TOO_MANY_REDIRECTS for URLs with many redirects (e.g., podcast URLs) |
 | `isAllowedOverRoaming` | Boolean   |          |  Android  | Whether this download may proceed over a roaming connection. By default, roaming is allowed |
-| `isAllowedOverMetered` | Boolean   |          |  Android  | Whether this download may proceed over a metered network connection. By default, metered networks are allowed |
+| `isAllowedOverMetered` | Boolean   |          |  Android  | Whether this download may proceed over a metered network connection. If not, it waits for an unmetered one. By default, metered networks are allowed |
 
 ### Returns
 
@@ -142,8 +142,8 @@ Sets global configuration for the downloader.
 | `progressMinBytes` | Number | Minimum number of bytes that must be downloaded before a progress event is emitted. When set to 0, only the percentage threshold (1% change) triggers progress updates. Default is 1048576 (1MB) |
 | `isLogsEnabled`   | Boolean | Enables/disables verbose debug logs in native code (iOS and Android). Works in both debug and release builds. Default is false |
 | `logCallback`   | (log: { message: string, taskId?: string }) => void | Optional callback function to receive native debug logs in JavaScript. Only called when `isLogsEnabled` is true |
-| `maxParallelDownloads` | Number | **iOS only**. Sets the maximum number of simultaneous connections per host for the download session. Must be >= 1. Default is 4. Note: Android's DownloadManager does not support this configuration |
-| `allowsCellularAccess` | Boolean | Controls whether downloads are allowed over cellular (metered) connections. When set to `false`, downloads will only occur over WiFi. Default is `true`. This is a cross-platform abstraction - on iOS it sets `allowsCellularAccess`, on Android it sets `isAllowedOverMetered` |
+| `maxParallelDownloads` | Number | iOS: the maximum number of simultaneous connections per host. Android: how many downloads the library's foreground service runs at once; `DownloadManager` and `JobScheduler` have limits of their own. Must be >= 1. Default is 4 |
+| `allowsCellularAccess` | Boolean | iOS: whether downloads are allowed over cellular connections. Default is `true`. No effect yet on Android; use `isAllowedOverMetered` per download there |
 | `showNotificationsEnabled` | Boolean | **Android only**. Show full download notifications. When `false`, creates minimal silent notifications (UIDT jobs on Android 14+ require a notification, but it will be barely visible). Default is `false` |
 | `notificationsGrouping` | Object | **Android only**. Configuration for notification grouping. See below for details |
 
@@ -173,7 +173,7 @@ import { setConfig } from '@fivecar/react-native-background-downloader'
 
 // Configure parallel downloads (iOS only) and cellular access
 setConfig({
-  maxParallelDownloads: 8,  // iOS only - max simultaneous connections per host
+  maxParallelDownloads: 8,  // Max simultaneous connections per host (iOS)
   allowsCellularAccess: false,  // Only download over WiFi
 })
 
@@ -292,7 +292,7 @@ Pauses the download. Returns a promise that resolves when the pause operation is
 
 Resumes a paused download. Returns a promise that resolves when the resume operation is complete.
 
-> **Note:** On Android, this uses HTTP Range headers to resume from the last downloaded byte position. If the server doesn't support range requests, the download will restart from the beginning.
+> **Note:** On Android, this uses HTTP Range headers to resume from the last downloaded byte position. If that isn't safe, e.g. because the file has changed on the server since, the download restarts from the beginning. See [Pause/Resume Implementation](./PLATFORM_NOTES.md#pauseresume-implementation).
 
 #### `stop(): Promise<void>`
 

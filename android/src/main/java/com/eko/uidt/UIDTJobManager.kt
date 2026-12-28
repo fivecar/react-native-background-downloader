@@ -15,6 +15,7 @@ import com.eko.RNBackgroundDownloaderModuleImpl
 import com.eko.ResumableDownloader
 import com.eko.UIDTDownloadJobService
 import com.eko.utils.ProgressUtils
+import java.io.File
 
 /**
  * Manages UIDT job scheduling, cancellation, pause and resume operations.
@@ -365,10 +366,13 @@ object UIDTJobManager {
             // Its notification is gone, so the ID offset can go back to the pool
             UIDTNotificationIds.release(configId)
             RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "Cancelled notification ${jobState.notificationId} for $configId")
+        } else {
+            // A job that waits, e.g. for Wi-Fi, can have a partial file from before
+            cancelPendingJob(context, configId)?.let { File(it.destination).delete() }
         }
 
         val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-        jobScheduler.cancel(UIDTJobIds.jobIdToCancel(configId, pendingJobs(jobScheduler)))
+        UIDTJobIds.jobIdToCancel(configId, pendingJobs(jobScheduler))?.let { jobScheduler.cancel(it) }
         UIDTJobRegistry.pendingHeaders.remove(configId)
         UIDTJobRegistry.activeJobs.remove(configId)
         // Clear persisted resume state so stale headers/bytes don't affect future downloads

@@ -1,5 +1,6 @@
 package com.eko
 
+import androidx.test.core.app.ApplicationProvider
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -65,7 +66,7 @@ class ResumableDownloaderConcurrencyTest {
             }
         }
         server.start()
-        downloader = ResumableDownloader()
+        downloader = ResumableDownloader(ResumeValidatorStore(ApplicationProvider.getApplicationContext()))
     }
 
     @After
