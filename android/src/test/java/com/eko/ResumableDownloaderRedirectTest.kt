@@ -75,4 +75,29 @@ class ResumableDownloaderRedirectTest {
         assertEquals(302, errorCode)
         assertEquals(1, server.requestCount)
     }
+
+    @Test
+    fun `a redirect to another host drops the credentials but not the requested URL`() {
+        // Nothing answers at the https URL, so the download is left waiting for its next attempt
+        val requested = server.url("/file").newBuilder().host("127.0.0.1").build().toString()
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "https://localhost:1/other"))
+        val downloader = ResumableDownloader(ResumeValidatorStore(ApplicationProvider.getApplicationContext()))
+
+        downloader.startDownload(
+            id = "moved",
+            url = requested,
+            destination = File(tempFolder.root, "moved").absolutePath,
+            headers = mapOf("Authorization" to "Bearer secret", "Accept" to "*/*"),
+            listener = listener,
+            isAllowedOverMetered = true
+        )
+        val deadline = System.currentTimeMillis() + 10_000
+        while (downloader.getState("moved")!!.url == requested && System.currentTimeMillis() < deadline) Thread.sleep(10)
+
+        val state = downloader.getState("moved")!!
+        assertEquals("https://localhost:1/other", state.url)
+        assertEquals(requested, state.requestedUrl)
+        assertEquals(mapOf("Accept" to "*/*"), state.headers)
+        downloader.cancel("moved")
+    }
 }

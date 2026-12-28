@@ -5,6 +5,7 @@ import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
+import android.net.NetworkCapabilities
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -42,7 +43,12 @@ class UIDTJobManagerTest {
         UIDTJobRegistry.activeJobs.clear()
     }
 
-    private fun schedule(configId: String, startByte: Long = 0, totalBytes: Long = -1): Boolean =
+    private fun schedule(
+        configId: String,
+        startByte: Long = 0,
+        totalBytes: Long = -1,
+        isAllowedOverMetered: Boolean = true
+    ): Boolean =
         UIDTJobManager.scheduleDownload(
             context = context,
             configId = configId,
@@ -52,7 +58,7 @@ class UIDTJobManagerTest {
             startByte = startByte,
             totalBytes = totalBytes,
             metadata = """{"groupId":"group-1"}""",
-            isAllowedOverMetered = true
+            isAllowedOverMetered = isAllowedOverMetered
         )
 
     /** Fill the scheduler with jobs belonging to the rest of the app. */
@@ -77,6 +83,20 @@ class UIDTJobManagerTest {
         val job = jobScheduler.allPendingJobs.single()
         assertEquals("https://example.com/a", job.extras.getString(UIDTConstants.KEY_URL))
         assertTrue(job.isUserInitiated)
+    }
+
+    @Test
+    fun `a download that isn't allowed over metered networks waits for an unmetered one`() {
+        assertTrue(schedule("unmetered", isAllowedOverMetered = false))
+        assertTrue(schedule("any"))
+
+        val needed = jobScheduler.allPendingJobs.associate { job ->
+            UIDTJobIds.configIdOf(job) to listOf(
+                NetworkCapabilities.NET_CAPABILITY_NOT_METERED,
+                NetworkCapabilities.NET_CAPABILITY_VALIDATED
+            ).map { job.requiredNetwork!!.hasCapability(it) }
+        }
+        assertEquals(mapOf("unmetered" to listOf(true, true), "any" to listOf(false, false)), needed)
     }
 
     @Test

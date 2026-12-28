@@ -58,6 +58,8 @@ class ResumableDownloaderResumeTest {
   @Volatile private var sendsLength = true
   /** The most bytes that a 206 response covers, even if the file goes on after them */
   @Volatile private var maxPartSize = Int.MAX_VALUE
+  /** How far before the requested position a 206 response starts */
+  @Volatile private var partOffset = 0
 
   @Before
   fun setUp() {
@@ -87,7 +89,7 @@ class ResumableDownloaderResumeTest {
     version.eTag?.let { response.setHeader("ETag", it) }
     version.lastModified?.let { response.setHeader("Last-Modified", it) }
 
-    val start = request.getHeader("Range")?.removePrefix("bytes=")?.removeSuffix("-")?.toInt()
+    val start = request.getHeader("Range")?.removePrefix("bytes=")?.removeSuffix("-")?.toInt()?.minus(partOffset)
     val ifRange = request.getHeader("If-Range")
     val isSameVersion = ifRange == null || ifRange == version.eTag || ifRange == version.lastModified
     if (start == null || (honorsIfRange && !isSameVersion)) {
@@ -115,19 +117,23 @@ class ResumableDownloaderResumeTest {
     val reachedHalf = CountDownLatch(1)
     val ended = CountDownLatch(1)
     @Volatile var error: String? = null
+    @Volatile var bytes: Pair<Long, Long>? = null
 
     override fun onBegin(id: String, expectedBytes: Long, headers: Map<String, String>) = Unit
     override fun onProgress(id: String, bytesDownloaded: Long, bytesTotal: Long) {
       if (bytesDownloaded >= FILE_SIZE / 2) reachedHalf.countDown()
     }
-    override fun onComplete(id: String, location: String, bytesDownloaded: Long, bytesTotal: Long) = ended.countDown()
+    override fun onComplete(id: String, location: String, bytesDownloaded: Long, bytesTotal: Long) {
+      bytes = Pair(bytesDownloaded, bytesTotal)
+      ended.countDown()
+    }
     override fun onError(id: String, error: String, errorCode: Int) {
       this.error = error
       ended.countDown()
     }
   }
 
-  private fun start(listener: ResumableDownloader.DownloadListener, startByte: Long = 0) {
+  private fun start(listener: ResumableDownloader.DownloadListener, startByte: Long = 0, totalBytes: Long = -1) {
     downloader.startDownload(
       id = ID,
       url = server.url("/episode.mp3").toString(),
@@ -135,6 +141,7 @@ class ResumableDownloaderResumeTest {
       headers = emptyMap(),
       listener = listener,
       startByte = startByte,
+      totalBytes = totalBytes,
       isAllowedOverMetered = true
     )
   }
@@ -162,6 +169,8 @@ class ResumableDownloaderResumeTest {
   private fun finish(outcome: Outcome) {
     assertTrue("the download never ended", outcome.ended.await(10, TimeUnit.SECONDS))
     assertNull(outcome.error)
+    val bytesTotal = if (sendsLength) destination.length() else -1L
+    assertEquals(Pair(destination.length(), bytesTotal), outcome.bytes)
   }
 
   private fun assertHolds(version: Version) = assertArrayEquals(version.bytes, destination.readBytes())
@@ -265,6 +274,32 @@ class ResumableDownloaderResumeTest {
     resumeAndFinish()
 
     assertHolds(changed)
+  }
+
+  @Test
+  fun `an answer from another position starts over`() {
+    val version = Version('a', eTag = "\"v1\"")
+    downloadHalfOf(version)
+    partOffset = 100
+
+    resumeAndFinish()
+
+    assertHolds(version)
+  }
+
+  @Test
+  fun `the size of an older version doesn't count`() {
+    val version = Version('a', eTag = "\"v1\"")
+    val partialSize = downloadHalfOf(version)
+
+    // A job that is started again still has the size from when it was scheduled. If the server
+    // doesn't repeat it, the size of the version that we have counts
+    downloader = newDownloader()
+    val outcome = Outcome()
+    start(outcome, startByte = partialSize, totalBytes = partialSize)
+    finish(outcome)
+
+    assertHolds(version)
   }
 
   @Test

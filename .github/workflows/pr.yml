@@ -64,6 +64,11 @@ jobs:
       - run: npx expo prebuild --platform android --no-install
         working-directory: example
 
+      # Robolectric fetches its Android versions itself, without retries
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: robolectric-${{ hashFiles('android/build.gradle') }}
       - name: Unit tests
         run: yarn test:android
       - name: Build the emulator tests
