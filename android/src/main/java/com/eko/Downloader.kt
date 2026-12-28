@@ -393,6 +393,12 @@ class Downloader(private val context: Context, private val storageManager: com.e
       context.startService(startIntent)
     }
 
+    // An ordinary job of the same download may still wait from an earlier attempt, and would
+    // write into the same file
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      UIDTDownloadJobService.cancelJob(context, info.configId)
+    }
+
     // Now use the direct service call path
     val settled = AtomicBoolean(false)
     executeWhenServiceReady {

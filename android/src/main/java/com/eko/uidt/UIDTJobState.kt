@@ -161,6 +161,7 @@ object UIDTJobRegistry {
     private const val PREFS_NAME = "rnbd_uidt_resume"
     private const val KEY_BYTES_PREFIX = "bytes_"
     private const val KEY_HEADERS_PREFIX = "headers_"
+    private const val KEY_FURTHEST_PREFIX = "furthest_"
 
     /**
      * Persist UIDT resume state (headers + byte position) to disk so it
@@ -209,12 +210,22 @@ object UIDTJobRegistry {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .remove("$KEY_BYTES_PREFIX$configId")
                 .remove("$KEY_HEADERS_PREFIX$configId")
+                .remove("$KEY_FURTHEST_PREFIX$configId")
                 .apply()
             RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "Cleared UIDT resume state for $configId")
         } catch (e: Exception) {
             RNBackgroundDownloaderModuleImpl.logE(UIDTConstants.TAG, "Failed to clear UIDT resume state for $configId: ${e.message}")
         }
     }
+
+    /** How far the runs of a job have got so far. Kept until [clearResumeState]. */
+    fun loadFurthestByte(context: Context, configId: String): Long =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getLong("$KEY_FURTHEST_PREFIX$configId", 0)
+
+    fun saveFurthestByte(context: Context, configId: String, furthestByte: Long) =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putLong("$KEY_FURTHEST_PREFIX$configId", furthestByte)
+            .apply()
 
     // Track active jobs for pause/resume
     val activeJobs = ConcurrentHashMap<String, JobState>()

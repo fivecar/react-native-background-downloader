@@ -58,10 +58,12 @@ internal object UIDTJobIds {
      * @param pendingJobs snapshot of the app's pending jobs, or null when it
      *        could not be read.
      */
-    fun jobIdFor(configId: String, pendingJobs: List<JobInfo>?): Int? {
-        pendingJobs?.firstOrNull { configIdOf(it) == configId }?.let { return it.id }
-        return synchronized(lock) { reservations[configId] }
-    }
+    fun jobIdFor(configId: String, pendingJobs: List<JobInfo>?): Int? =
+        jobIdOf(configId, pendingJobs) ?: synchronized(lock) { reservations[configId] }
+
+    /** Like [jobIdFor], without IDs that are only reserved. */
+    fun jobIdOf(configId: String, pendingJobs: List<JobInfo>?): Int? =
+        pendingJobs?.firstOrNull { configIdOf(it) == configId }?.id
 
     /**
      * The ID to cancel for a download, or null if it holds no job. With the
