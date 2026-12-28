@@ -1,6 +1,7 @@
 package com.eko
 
 import androidx.test.core.app.ApplicationProvider
+import com.google.common.util.concurrent.Uninterruptibles
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -77,7 +78,7 @@ class ResumableDownloaderConcurrencyTest {
         ResumableDownloader.setMaxConcurrentTransfers(DownloadConstants.DEFAULT_MAX_PARALLEL_DOWNLOADS)
     }
 
-    private fun start(id: String) {
+    private fun start(id: String, listener: ResumableDownloader.DownloadListener = this.listener) {
         downloader.startDownload(
             id = id,
             url = server.url("/$id").toString(),
@@ -182,6 +183,37 @@ class ResumableDownloaderConcurrencyTest {
 
         holdResponses.countDown()
         awaitUntil("the resumed download to start") { requested.size == 2 }
+    }
+
+    /** Keeps a transfer busy in its first progress report until it's told to go on. */
+    private inner class BusyListener : ResumableDownloader.DownloadListener by listener {
+        val isBusy = CountDownLatch(1)
+        val mayGoOn = CountDownLatch(1)
+
+        override fun onProgress(id: String, bytesDownloaded: Long, bytesTotal: Long) {
+            isBusy.countDown()
+            // Not cut short by the interrupt that comes with a pause
+            Uninterruptibles.awaitUninterruptibly(mayGoOn, 20, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `a download resumed before its old transfer has ended isn't lost`() {
+        ResumableDownloader.setMaxConcurrentTransfers(2)
+        holdResponses.countDown()
+        val other = BusyListener().also { start("other", it) }
+        val old = BusyListener().also { start("resumed", it) }
+        listOf(other, old).forEach { assertTrue(it.isBusy.await(10, TimeUnit.SECONDS)) }
+
+        // Has to wait for a slot, as its old transfer still has one
+        downloader.pause("resumed")
+        downloader.resume("resumed", listener)
+        val otherTransfer = downloader.getState("other")!!.thread!!
+        other.mayGoOn.countDown()
+        otherTransfer.join(5000)
+        old.mayGoOn.countDown()
+
+        awaitUntil("the resumed download to complete") { completed.contains("resumed") }
     }
 
     @Test

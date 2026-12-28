@@ -1,5 +1,6 @@
 package com.eko.utils
 
+import android.security.NetworkSecurityPolicy
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -14,6 +15,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import java.net.URL
 
 /**
@@ -21,7 +24,7 @@ import java.net.URL
  * answered with it, keeping that URL's scheme, host, port and directory.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], shadows = [ShadowCleartextPolicy::class])
 class RedirectResolverTest {
 
     private lateinit var server: MockWebServer
@@ -117,8 +120,18 @@ class RedirectResolverTest {
     }
 
     @Test
-    fun `refuses an https to http downgrade even on the same host`() {
-        assertFalse(RedirectResolver.isSafeHop(URL("https://a.example/x"), URL("http://a.example/y"), emptyMap()))
+    fun `follows a redirect from https to http only if the app allows cleartext`() {
+        val from = URL("https://a.example/x")
+        val to = URL("http://a.example/y")
+        ShadowCleartextPolicy.isPermitted = false
+        assertFalse(RedirectResolver.mayFollow(from, to))
+        ShadowCleartextPolicy.isPermitted = true
+        assertTrue(RedirectResolver.mayFollow(from, to))
+        assertFalse("credentials", RedirectResolver.isSafeHop(from, to, mapOf("Authorization" to "x")))
+    }
+
+    @Test
+    fun `follows a redirect from http to https`() {
         assertTrue(RedirectResolver.isSafeHop(URL("http://a.example/x"), URL("https://a.example/y"), emptyMap()))
     }
 
@@ -129,5 +142,15 @@ class RedirectResolverTest {
         assertFalse(RedirectResolver.isSafeHop(from, to, mapOf("cookie" to "s=1")))
         assertFalse(RedirectResolver.isSafeHop(from, to, mapOf("PROXY-AUTHORIZATION" to "x")))
         assertTrue(RedirectResolver.isSafeHop(from, URL("https://a.example:443/y"), mapOf("Authorization" to "x")))
+    }
+}
+
+@Implements(NetworkSecurityPolicy::class)
+class ShadowCleartextPolicy {
+    @Implementation
+    fun isCleartextTrafficPermitted(@Suppress("UNUSED_PARAMETER") hostname: String): Boolean = isPermitted
+
+    companion object {
+        var isPermitted = true
     }
 }

@@ -258,13 +258,14 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     override fun onComplete(id: String, location: String, bytesDownloaded: Long, bytesTotal: Long) {
       // Drop any buffered progress for this task so it cannot arrive in JS after downloadComplete
       progressReporter.clearPendingReport(id)
-      eventEmitter.emitComplete(id, location, bytesDownloaded, bytesTotal)
 
-      // Clean up all download state
+      // Clean up all download state. Before the event, as its handler may stop the task,
+      // which deletes the file of a download that hasn't finished
       synchronized(sharedLock) {
         cleanupDownloadState(id, removePausedState = false)
         downloader.removePausedState(id, deleteFile = false)
       }
+      eventEmitter.emitComplete(id, location, bytesDownloaded, bytesTotal)
     }
 
     override fun onError(id: String, error: String, errorCode: Int) {
@@ -665,7 +666,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       downloader.saveActiveDownloadSnapshot(
         Downloader.PausedDownloadInfo(
           configId = configId,
-          url = state.url,
+          url = state.requestedUrl,
           destination = state.destination,
           headers = headers,
           bytesDownloaded = bytesDownloaded,
@@ -870,8 +871,9 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     // and per-download titles work for a fresh download instead of only after a
     // pause/resume. DownloadManager stays as the fallback for when the job can't
     // be scheduled - most importantly download() called from the background,
-    // where user-initiated jobs are refused.
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+    // where user-initiated jobs are refused. It also takes the downloads that must
+    // not run over roaming, which only it can enforce.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && isAllowedOverRoaming) {
       if (startWithResumableDownloader(allowServiceFallback = false)) {
         logD(NAME, "Android 14+: using a UIDT job for download: $id")
         return
@@ -944,7 +946,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
           downloader.savePausedDownloadState(
             Downloader.PausedDownloadInfo(
               configId = configId,
-              url = state.url,
+              url = state.requestedUrl,
               destination = state.destination,
               headers = headers,
               bytesDownloaded = state.bytesDownloaded.get(),

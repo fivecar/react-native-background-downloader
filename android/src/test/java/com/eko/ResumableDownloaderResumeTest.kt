@@ -185,10 +185,11 @@ class ResumableDownloaderResumeTest {
     repeat(20) {
       val outcome = Outcome()
       start(outcome)
+      val state = downloader.getState(ID)!!
       assertTrue(outcome.reachedHalf.await(10, TimeUnit.SECONDS))
       downloader.pause(ID)
 
-      assertEquals(downloader.getBytesDownloaded(ID), destination.length())
+      assertEquals(state.bytesDownloaded.get(), destination.length())
       downloader.cancel(ID)
     }
   }

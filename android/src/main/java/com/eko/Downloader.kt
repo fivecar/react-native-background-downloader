@@ -78,9 +78,11 @@ class Downloader(private val context: Context, private val storageManager: com.e
     }
   }
 
+  private val validators = ResumeValidatorStore(context)
+
   // Expose resumableDownloader for compatibility (delegates to service)
   // Cache a fallback instance to avoid creating new instances on every access when service is null
-  private val fallbackResumableDownloader: ResumableDownloader by lazy { ResumableDownloader(ResumeValidatorStore(context)) }
+  private val fallbackResumableDownloader: ResumableDownloader by lazy { ResumableDownloader(validators) }
   val resumableDownloader: ResumableDownloader
     get() = downloadService?.resumableDownloader ?: fallbackResumableDownloader
 
@@ -99,10 +101,13 @@ class Downloader(private val context: Context, private val storageManager: com.e
     val bytesTotal: Long,
     val metadata: String = "{}",
     val isAllowedOverMetered: Boolean = true
-  )
+  ) {
+    /** Whether it got a response. If not, a file at the destination is from before this download. */
+    val hasBegun: Boolean get() = bytesDownloaded > 0 || bytesTotal > 0
+  }
 
   init {
-    ResumeValidatorStore(context).removeOrphans()
+    validators.removeOrphans()
     bindToService()
     // Load persisted paused downloads
     storageManager?.let {
@@ -508,6 +513,10 @@ class Downloader(private val context: Context, private val storageManager: com.e
         destFile.delete()
       }
     }
+    // A job that waits, e.g. for Wi-Fi, can have a partial file from before
+    storageManager?.loadActiveDownloads()?.get(configId)?.let {
+      if (it.hasBegun) File(it.destination).delete()
+    }
 
     return downloadService?.cancelDownload(configId) ?: false
   }
@@ -539,7 +548,10 @@ class Downloader(private val context: Context, private val storageManager: com.e
 
   fun takeFinishedDownloads(): Map<String, PausedDownloadInfo> {
     val finished = finishedDownloads.toMap()
-    finished.keys.forEach { finishedDownloads.remove(it) }
+    finished.keys.forEach {
+      finishedDownloads.remove(it)
+      removeActiveDownloadSnapshot(it)
+    }
     return finished
   }
 
@@ -579,8 +591,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
     if (errorCode == HTTP_RANGE_NOT_SATISFIABLE) return false
 
     val snapshot = storageManager?.loadActiveDownloads()?.get(configId) ?: return false
-    // It never got a response, so a file at the destination is from before this download
-    if (snapshot.bytesDownloaded <= 0 && snapshot.bytesTotal <= 0) return false
+    if (!snapshot.hasBegun) return false
 
     // The snapshot's byte count lags the file
     val fileLength = File(snapshot.destination).length()
@@ -628,9 +639,13 @@ class Downloader(private val context: Context, private val storageManager: com.e
 
       // Finished with no app to report to: a job that completes in a process without the
       // app records its final size. Report it as done once, not as paused (resuming a
-      // complete file fails with 416)
-      if (info.bytesTotal > 0 && fileLength >= info.bytesTotal) {
+      // complete file fails with 416). The size in the snapshot can be that of an older
+      // version of the file, the one in the validator can't
+      val bytesTotal = validators.load(info.destination)?.bytesTotal ?: info.bytesTotal
+      if (bytesTotal > 0 && fileLength == bytesTotal) {
         finishedDownloads[configId] = info.copy(bytesDownloaded = fileLength)
+        // Its snapshot stays until the app has asked, see takeFinishedDownloads
+        stillLive.add(configId)
         continue
       }
 

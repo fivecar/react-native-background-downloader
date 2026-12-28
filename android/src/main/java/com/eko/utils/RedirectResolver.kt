@@ -1,5 +1,6 @@
 package com.eko.utils
 
+import android.security.NetworkSecurityPolicy
 import com.eko.DownloadConstants
 import com.eko.RNBackgroundDownloaderModuleImpl
 import com.facebook.react.bridge.ReadableMap
@@ -61,7 +62,7 @@ object RedirectResolver {
                     val nextUrl = URL(URL(currentUrl), location)
                     if (!isSafeHop(URL(currentUrl), nextUrl, headers)) {
                         // Leave this hop to the downloader: the platform's own redirect
-                        // handling drops credentials across hosts and refuses downgrades
+                        // handling drops credentials across hosts and judges downgrades
                         RNBackgroundDownloaderModuleImpl.logW(TAG, "Not following redirect from $previousUrl to $nextUrl")
                         connection.disconnect()
                         break
@@ -96,14 +97,23 @@ object RedirectResolver {
     }
 
     /**
-     * Whether the resolver may probe [next] with the request's headers. Only http(s),
-     * never https -> http, and no other origin while credentials are attached -
+     * Whether a redirect from [current] may be followed to [next]: only to http(s), and from
+     * https to http only if the app allows cleartext traffic to that host.
+     */
+    internal fun mayFollow(current: URL, next: URL): Boolean = when (next.protocol.lowercase()) {
+        "https" -> true
+        "http" -> current.protocol.equals("http", ignoreCase = true) ||
+            NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(next.host)
+        else -> false
+    }
+
+    /**
+     * Whether the resolver may probe [next] with the request's headers. Only where
+     * [mayFollow] allows it, and no other origin while credentials are attached -
      * every probe resends all headers, and the resolved URL is downloaded with them.
      */
     internal fun isSafeHop(current: URL, next: URL, headers: Map<String, String>): Boolean {
-        val scheme = next.protocol.lowercase()
-        if (scheme != "http" && scheme != "https") return false
-        if (current.protocol.equals("https", ignoreCase = true) && scheme == "http") return false
+        if (!mayFollow(current, next)) return false
         val sameOrigin = current.protocol.equals(next.protocol, ignoreCase = true) &&
             current.host.equals(next.host, ignoreCase = true) &&
             effectivePort(current) == effectivePort(next)

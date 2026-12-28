@@ -327,10 +327,7 @@ class UnmeteredNetworkGate(
     return try {
       connectivityManager.registerDefaultNetworkCallback(defaultCallback)
       defaultNetworkCallback = defaultCallback
-      // Validated, as the gate also binds to networks that aren't the default one. Wi-Fi with a
-      // login page would otherwise answer a plain http download with that page
-      val request = NetworkRequestUtils.internetRequest(requireUnmetered = true, requireValidated = true)
-      connectivityManager.registerNetworkCallback(request, callback)
+      connectivityManager.registerNetworkCallback(NetworkRequestUtils.internetRequest(requireUnmetered = true), callback)
       networkCallback = callback
       RNBackgroundDownloaderModuleImpl.logD(TAG, "Registered unmetered network callback")
       true

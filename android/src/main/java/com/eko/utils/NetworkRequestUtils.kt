@@ -21,17 +21,16 @@ object NetworkRequestUtils {
      * only non-VPN networks are considered; a kill-switch VPN blocks that
      * traffic and the transfer never starts.
      *
-     * @param requireValidated whether Android must have reached the internet over the
-     *        network. Not for JobScheduler, which looks after that itself.
+     * An unmetered network also has to be validated: Android has reached the internet
+     * over it, as JobInfo.setRequiredNetworkType asks for too. Otherwise Wi-Fi with a
+     * login page would end the wait, and answer a plain http download with that page.
      */
-    fun internetRequest(requireUnmetered: Boolean, requireValidated: Boolean = false): NetworkRequest {
+    fun internetRequest(requireUnmetered: Boolean): NetworkRequest {
         val builder = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         if (requireUnmetered) {
             builder.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        }
-        if (requireValidated) {
             builder.addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         }
         return builder.build()
@@ -44,6 +43,7 @@ object NetworkRequestUtils {
     fun isUnmetered(capabilities: NetworkCapabilities?): Boolean {
         return capabilities != null &&
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 }

@@ -91,10 +91,16 @@ class UnmeteredNetworkGateTest {
         server.shutdown()
     }
 
-    private fun capabilities(unmetered: Boolean, vpn: Boolean = false, downstreamKbps: Int = 0): NetworkCapabilities {
+    private fun capabilities(
+        unmetered: Boolean,
+        vpn: Boolean = false,
+        downstreamKbps: Int = 0,
+        validated: Boolean = true
+    ): NetworkCapabilities {
         val capabilities = ShadowNetworkCapabilities.newInstance()
         val shadow = shadowOf(capabilities)
         shadow.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        if (validated) shadow.addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         if (unmetered) shadow.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         shadow.addTransportType(if (vpn) NetworkCapabilities.TRANSPORT_VPN else NetworkCapabilities.TRANSPORT_WIFI)
         // Stands in for the signal-strength updates that change capabilities constantly
@@ -131,6 +137,19 @@ class UnmeteredNetworkGateTest {
         unmeteredCallback.onAvailable(wifi)
         if (vpnUnmetered) unmeteredCallback.onAvailable(vpn)
         gate.awaitCallbacks()
+    }
+
+    @Test
+    fun `waits until Wi-Fi with a login page lets it through`() {
+        park("a")
+
+        defaultCallback.onCapabilitiesChanged(wifi, capabilities(unmetered = true, validated = false))
+        gate.awaitCallbacks()
+        assertNull(boundNetwork("a"))
+
+        defaultCallback.onCapabilitiesChanged(wifi, capabilities(unmetered = true))
+        gate.awaitCallbacks()
+        assertEquals(wifi, boundNetwork("a"))
     }
 
     @Test

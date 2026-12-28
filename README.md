@@ -59,7 +59,7 @@
   - [Downloading a file](#downloading-a-file)
   - [Re-Attaching to background tasks](#re-attaching-to-background-tasks)
 - [⚙️ Advanced Configuration](#️-advanced-configuration)
-    - [Max Parallel Downloads (iOS only)](#max-parallel-downloads-ios-only)
+    - [Max Parallel Downloads](#max-parallel-downloads)
     - [Cellular/WiFi Restrictions](#cellularwifi-restrictions)
 - [📚 API](#-api)
   - [Quick Reference](#quick-reference)
@@ -419,7 +419,7 @@ Headers given in `createDownloadTask()` are **merged** with the ones given in `s
 
 You can configure global settings for download behavior using `setConfig()`:
 
-#### Max Parallel Downloads (iOS only)
+#### Max Parallel Downloads
 
 Control how many simultaneous downloads can occur per host. This is useful for managing bandwidth and server load.
 
@@ -432,7 +432,7 @@ setConfig({
 })
 ```
 
-**Note:** On Android, this only limits the downloads that the library's foreground service runs. `DownloadManager` and `JobScheduler`, which run most of them, have limits of their own. See [Platform Notes](./docs/PLATFORM_NOTES.md#max-parallel-downloads).
+**Note:** On Android, this only limits the downloads that the library's foreground service runs. `DownloadManager` and `JobScheduler`, which run most of them, have limits of their own. See [Platform Notes](./docs/PLATFORM_NOTES.md#max-parallel-downloads-on-android).
 
 #### Cellular/WiFi Restrictions
 
@@ -456,7 +456,7 @@ This is a cross-platform setting that works on both iOS and Android:
 - **iOS**: Sets the `allowsCellularAccess` property on the NSURLSession configuration
 - **Android**: Has no effect yet on downloads made with `createDownloadTask()`, which allow metered networks by default. Set `isAllowedOverMetered` per download instead:
 
-**Per download (Android only):** With `isAllowedOverMetered: false`, a download waits for an unmetered network, stops when it is lost, and carries on when there is one again, also after your app was closed. Note that Android also counts some Wi-Fi networks as metered, e.g. a phone's hotspot.
+**Per download (Android only):** With `isAllowedOverMetered: false`, a download waits for an unmetered network, stops when it is lost, and carries on when there is one again, also after your app was closed. The network also has to have internet access. Note that Android also counts some Wi-Fi networks as metered, e.g. a phone's hotspot.
 
 ```javascript
 const task = createDownloadTask({

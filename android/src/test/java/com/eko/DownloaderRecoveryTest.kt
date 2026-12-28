@@ -12,6 +12,7 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 import java.util.UUID
 
 /**
@@ -49,12 +50,26 @@ class DownloaderRecoveryTest {
     fun `a download whose file is complete is recovered as finished, once`() {
         snapshot("complete", fileBytes = 100, bytesTotal = 100)
 
+        // An app start that never asks for its downloads
+        Downloader(context, storage)
         val downloader = Downloader(context, storage)
 
         assertEquals(setOf("complete"), downloader.takeFinishedDownloads().keys)
         assertTrue(downloader.getAllPausedDownloads().isEmpty())
         assertTrue(downloader.takeFinishedDownloads().isEmpty())
         assertTrue(storage.loadActiveDownloads().isEmpty())
+    }
+
+    @Test
+    fun `a download that started over with a larger version isn't taken for finished`() {
+        snapshot("larger", fileBytes = 300, bytesTotal = 100)
+        val path = File(tempFolder.root, "larger").path
+        ResumeValidatorStore(context).save(path, ResumeValidator("ETag", "\"v2\"", bytesTotal = 500))
+
+        val downloader = Downloader(context, storage)
+
+        assertEquals(300L, downloader.getAllPausedDownloads()["larger"]?.bytesDownloaded)
+        assertTrue(downloader.takeFinishedDownloads().isEmpty())
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.eko
 
 import android.net.Network
 import com.eko.utils.HeaderUtils
+import com.eko.utils.RedirectResolver
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -46,9 +47,13 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
 
   data class DownloadState(
     val id: String,
+    // Where the transfer goes on, which a redirect changes
     val url: String,
     val destination: String,
     val headers: Map<String, String>,
+    // What the app asked for. Saved states use it, as the headers they come with may
+    // hold credentials that the target of a redirect must not get
+    val requestedUrl: String = url,
     val isPaused: AtomicBoolean = AtomicBoolean(false),
     val isCancelled: AtomicBoolean = AtomicBoolean(false),
     val bytesDownloaded: AtomicLong = AtomicLong(0),
@@ -170,12 +175,17 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
       if (transferring[id] != sessionId) return
       transferring.remove(id)
 
-      while (next == null && waitingForSlot.isNotEmpty()) {
-        val candidateId = waitingForSlot.removeFirst()
+      val waiting = waitingForSlot.iterator()
+      while (next == null && waiting.hasNext()) {
+        val candidateId = waiting.next()
+        // Resumed before its old transfer has ended. It keeps its place, and starts when that
+        // transfer gives back its slot
+        if (transferring.containsKey(candidateId)) continue
+
+        waiting.remove()
         val candidate = activeDownloads[candidateId] ?: continue
         // Skip downloads that stopped waiting while they were in the queue
         if (candidate.isCancelled.get() || candidate.isPaused.get()) continue
-        if (transferring.containsKey(candidateId)) continue
 
         nextSessionId = candidate.sessionId.get()
         transferring[candidateId] = nextSessionId
@@ -626,22 +636,19 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
         HttpURLConnection.HTTP_SEE_OTHER,
         307, 308 -> {
           // HttpURLConnection follows same-scheme redirects itself, so this only
-          // sees ones that switch between http and https - which the platform
-          // refuses on purpose. Follow only http -> https upgrades, a bounded
-          // number of times, and drop credentials when the host changes.
+          // sees ones that switch between http and https. Follow those that the app
+          // allows, a bounded number of times, and drop credentials when the host
+          // changes or the connection is no longer encrypted.
           val location = connection.getHeaderField("Location")
           val newUrl = location?.let { runCatching { URL(URL(state.url), it) }.getOrNull() }
           val currentUrl = URL(state.url)
-          if (newUrl == null || redirectsLeft <= 0 ||
-            !currentUrl.protocol.equals("http", ignoreCase = true) ||
-            !newUrl.protocol.equals("https", ignoreCase = true)
-          ) {
+          if (newUrl == null || redirectsLeft <= 0 || !RedirectResolver.mayFollow(currentUrl, newUrl)) {
             val error = DownloadResult.httpError(state.id, responseCode, "Refusing to follow redirect to $location")
             listener.onError(state.id, error.message, error.errorCode)
             return error
           }
           connection.disconnect()
-          val headers = if (newUrl.host.equals(currentUrl.host, ignoreCase = true)) {
+          val headers = if (newUrl.host.equals(currentUrl.host, ignoreCase = true) && newUrl.protocol == "https") {
             state.headers
           } else {
             HeaderUtils.withoutCredentials(state.headers)
@@ -658,7 +665,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
           RNBackgroundDownloaderModuleImpl.logW(TAG, "Range not satisfiable for ${state.id}, checking if complete")
 
           // The download might already be complete
-          if (destFile.exists() && state.bytesTotal > 0 && destFile.length() >= state.bytesTotal) {
+          if (destFile.exists() && state.bytesTotal > 0 && destFile.length() == state.bytesTotal) {
             // File is complete
             validators.remove(state.destination)
             activeDownloads.remove(state.id)
@@ -869,6 +876,7 @@ class ResumableDownloader(private val validators: ResumeValidatorStore) {
       url = url,
       destination = this.destination,
       headers = headers,
+      requestedUrl = this.requestedUrl,
       isPaused = this.isPaused,
       isCancelled = this.isCancelled,
       bytesDownloaded = this.bytesDownloaded,

@@ -10,10 +10,10 @@ Android only. iOS and the JavaScript API are the same as in v4.5.6.
 
 - **`isAllowedOverMetered: false` now works for every download.** It was ignored unless `DownloadManager` ran the download, so not on Android 16 and later, not after a pause, and not for files in the app's internal storage. Such downloads now wait for an unmetered network, stop when it's lost, and carry on when there is one again, also after your app was closed.
 - **A resumed download starts over if the server can't confirm that the file is still the same.** See below.
-- On Android 14 and 15, new downloads run as user-initiated jobs, as on 16. `DownloadManager` is the fallback.
+- On Android 14 and 15, new downloads run as user-initiated jobs, as on 16. `DownloadManager` is the fallback, and still runs downloads with `isAllowedOverRoaming: false`. A job sends the system's `User-Agent` unless you set one, where `DownloadManager` sent the library's.
 - A lost connection is retried before the download fails. A failed download keeps its partial file, and `getExistingDownloadTasks()` returns it as paused after a restart; call `stop()` to discard it.
 - `setConfig({ maxParallelDownloads })` also limits what the library's foreground service runs at once on Android.
-- Downloads that v4.5.6 started or paused are still there after the update, with their headers and metadata. They start over from the beginning when they continue, since v4.5.6 didn't save which version of the file they hold.
+- Downloads that v4.5.6 started or paused are still there after the update, with their headers and metadata. They start over from the beginning when they continue, since v4.5.6 didn't save which version of the file they hold. **Exception:** if R8 minifies your release build and you had no keep rule for `StorageManager$PausedDownloadInfoData`, v4.5.6 saved them under names that the new version can't read. `getExistingDownloadTasks()` then no longer returns paused and interrupted ones, so start them again.
 - Proguard rules come with the library.
 
 ### Fixes on top of upstream
@@ -22,9 +22,14 @@ Android only. iOS and the JavaScript API are the same as in v4.5.6.
 - A transfer that was paused or replaced at the wrong moment could still write into the file afterwards.
 - A download that starts over reports its progress again from the start.
 - Android 14 and later: a download that may use mobile data goes on with it when Wi-Fi is lost, instead of trying the lost network until it fails.
-- Android 13 and earlier: a download that waits for an unmetered network no longer starts on Wi-Fi without working internet, such as one with a login page.
+- A download that waits for an unmetered network no longer starts on Wi-Fi without working internet, such as one with a login page.
+- A redirect from https to http is followed if your app allows cleartext traffic to that host, as in v4.5.6. Upstream refuses all of them.
+- After a redirect to another host, a paused download no longer sends its credentials there when it's resumed.
+- A download that was paused and resumed at once could wait forever for its turn in the foreground service.
+- A download that finished while the app was closed is reported to the first launch that asks for it, even if a launch before that didn't.
 - Stopping a download that had no job could cancel another one's.
 - Stopping a download that waits for a network deletes its partial file.
+- Stopping a download right after it has finished keeps its file.
 - After a JS reload, a finished download could lose its file.
 - After a restart of the app, a running download could lose its metadata.
 

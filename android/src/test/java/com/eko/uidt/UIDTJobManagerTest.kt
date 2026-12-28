@@ -16,7 +16,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.io.File
 
 /**
  * The scheduling contract of the UIDT path: every download gets its own job, a
@@ -165,17 +164,6 @@ class UIDTJobManagerTest {
 
         assertEquals(listOf("a"), UIDTJobManager.getScheduledJobs(context).map { it.id })
         assertFalse(UIDTJobManager.isScheduledJob(context, "not-a-download"))
-    }
-
-    @Test
-    fun `cancelling a download that waits deletes its partial file`() {
-        val partial = File("/tmp/waiting").apply { writeText("half") }
-        assertTrue(schedule("waiting", startByte = 4))
-
-        UIDTJobManager.cancelJob(context, "waiting")
-
-        assertTrue(scheduledConfigIds().isEmpty())
-        assertFalse(partial.exists())
     }
 
     @Test

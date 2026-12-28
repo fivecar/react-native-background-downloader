@@ -253,7 +253,9 @@ open class UIDTDownloadJobService : JobService() {
                 savedStartByte = diskResumeState.second
             }
             else -> {
-                headers = emptyMap()
+                // A job that v4.5.6 was running didn't leave its headers there
+                headers = StorageManager(this, RNBackgroundDownloaderModuleImpl.NAME)
+                    .loadActiveDownloads()[configId]?.headers ?: emptyMap()
                 savedStartByte = startByteFromExtras
             }
         }

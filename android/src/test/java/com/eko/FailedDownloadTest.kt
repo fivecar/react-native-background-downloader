@@ -138,6 +138,39 @@ class FailedDownloadTest {
     }
 
     @Test
+    fun `stop discards the partial file of a download that waits for a network`() {
+        start("a")
+        receive("a", 400)
+
+        module.stopTask("a")
+
+        assertFalse(file.exists())
+        assertTrue(jobScheduler.allPendingJobs.isEmpty())
+    }
+
+    @Test
+    fun `stop leaves a file from before a download that hasn't begun`() {
+        file.writeBytes(ByteArray(300))
+        start("a")
+
+        module.stopTask("a")
+
+        assertTrue(file.exists())
+    }
+
+    @Test
+    fun `stop leaves the file of a finished download alone`() {
+        start("a")
+        receive("a", 1000)
+        // The system still lists the job for a moment
+        UIDTJobRegistry.downloadListener!!.onComplete("a", file.path, 1000, 1000)
+
+        module.stopTask("a")
+
+        assertTrue(file.exists())
+    }
+
+    @Test
     fun `a download that failed before any data is not kept`() {
         start("a")
         fail("a", 404)

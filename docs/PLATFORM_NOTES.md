@@ -68,11 +68,11 @@ Android has three of them, and the library picks per download:
 | 14-15 (API 34-35) | UIDT job, falling back to `DownloadManager` | The job can only be scheduled while the app is visible, so a download started from the background runs through `DownloadManager` instead |
 | 13 and below | `DownloadManager`, falling back to the foreground service | The service also takes over when `DownloadManager` refuses the destination path |
 
-A UIDT job is not subject to App Standby quotas, keeps running when the app is backgrounded, and is the only path where the library manages the download's notification - so notification grouping, the completion notification, the Cancel action and per-download titles apply to downloads that run as jobs. A download that resumes after a pause always resumes as a UIDT job on Android 14+, whichever mechanism started it.
+A UIDT job is not subject to App Standby quotas, keeps running when the app is backgrounded, and is the only path where the library manages the download's notification, so notification grouping only applies to downloads that run as jobs. A download that resumes after a pause always resumes as a UIDT job on Android 14+, whichever mechanism started it.
 
-### Max Parallel Downloads
+### Max parallel downloads on Android
 
-You can configure the maximum number of simultaneous connections per host using `setConfig({ maxParallelDownloads: 8 })`. Default is 4.
+`setConfig({ maxParallelDownloads: N })` (default 4) limits how many downloads the library's own foreground service transfers at once. The others wait for one of them to end. Downloads that run as jobs or through `DownloadManager`, which are most of them, aren't limited by it: Android decides how many of those run at once.
 
 ### Many concurrent downloads (Android 14+)
 
@@ -101,9 +101,15 @@ const task = createDownloadTask({
 })
 ```
 
+Redirects between http and https are followed too. From https to http, that's only the case if your app allows cleartext traffic to that host. Credentials (`Authorization`, `Cookie`, `Proxy-Authorization`) aren't sent on to another host, or after a redirect to http.
+
+### Roaming
+
+`isAllowedOverRoaming: false` only has an effect while `DownloadManager` runs the download. That's not the case on Android 16 and later, for files in your app's internal storage, and after a pause.
+
 ### Slow-Responding URLs
 
-The library automatically includes connection timeout improvements for slow-responding URLs. By default, the following headers are added to all download requests on Android:
+The library automatically includes connection timeout improvements for slow-responding URLs. By default, the following headers are added to the requests that `DownloadManager` makes:
 
 - `Connection: keep-alive` - Keeps the connection open for better handling
 - `Keep-Alive: timeout=600, max=1000` - Sets a 10-minute keep-alive timeout
