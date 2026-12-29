@@ -6,7 +6,7 @@ Android only.
 
 ### ✨ Features
 
-- Your app can remove the permission `FOREGROUND_SERVICE_DATA_SYNC`, and with it the declaration that Google Play asks for. On Android 14 and later, the library then uses jobs instead of its foreground service. Until now, Android could end an app that did this when a download started in the background. See [Platform Notes](./docs/PLATFORM_NOTES.md#google-play-console-declaration)
+- Your app can remove the permission `FOREGROUND_SERVICE_DATA_SYNC`, so that Google Play shouldn't ask for the data sync declaration any more. On Android 14 and later, the library then uses jobs instead of its foreground service. Until now, a download that started in the background would have run without any protection in such an app. See [Platform Notes](./docs/PLATFORM_NOTES.md#google-play-console-declaration)
 
 ### 🐛 Bug Fixes
 

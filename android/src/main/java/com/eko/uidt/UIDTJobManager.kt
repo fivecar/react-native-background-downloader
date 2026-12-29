@@ -198,13 +198,24 @@ object UIDTJobManager {
         val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
         for (job in pendingJobs(jobScheduler).orEmpty()) {
             val configId = UIDTJobIds.configIdOf(job) ?: continue
-            if (job.isUserInitiated || UIDTJobRegistry.isActiveJob(configId)) continue
+            if (job.isUserInitiated || !isWaiting(jobScheduler, configId, job.id)) continue
             val info = pendingJobInfo(context, configId, job) ?: continue
             scheduleDownload(
                 context, configId, info.url, info.destination, info.headers, info.startByte,
                 info.totalBytes, info.metadata, info.isAllowedOverMetered
             )
         }
+    }
+
+    /**
+     * Whether the job hasn't been started. The system lists a job that has just finished or been
+     * paused for a moment longer, and starting that one again would overwrite its file.
+     */
+    private fun isWaiting(jobScheduler: JobScheduler, configId: String, jobId: Int): Boolean {
+        if (UIDTJobRegistry.isActiveJob(configId)) return false
+        val reason = jobScheduler.getPendingJobReason(jobId)
+        return reason != JobScheduler.PENDING_JOB_REASON_EXECUTING &&
+            reason != JobScheduler.PENDING_JOB_REASON_INVALID_JOB_ID
     }
 
     /**

@@ -386,12 +386,6 @@ class Downloader(private val context: Context, private val storageManager: com.e
       return true
     }
 
-    // An ordinary job of the same download may still wait from an earlier attempt, and would
-    // write into the same file
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-      UIDTDownloadJobService.cancelJob(context, info.configId)
-    }
-
     // Now use the direct service call path
     val settled = AtomicBoolean(false)
     executeWhenServiceReady {
@@ -439,7 +433,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
       return true
     }
     // An app can remove this permission from its manifest. Android would still start the service,
-    // but not let it into the foreground, and then end the app for not getting there
+    // but not let it into the foreground
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
       context.checkSelfPermission(Manifest.permission.FOREGROUND_SERVICE_DATA_SYNC) != PackageManager.PERMISSION_GRANTED
     ) {

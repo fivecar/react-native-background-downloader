@@ -55,6 +55,7 @@ class DownloaderResumeTest {
         jobScheduler.cancelAll()
         UIDTJobRegistry.activeJobs.clear()
         ShadowVisibility.isVisible = true
+        ShadowVisibility.pendingReason = JobScheduler.PENDING_JOB_REASON_CONSTRAINT_CONNECTIVITY
     }
 
     private fun pauseAndResume(destination: File, bytesDownloaded: Long, context: Context = this.context): Long {
@@ -151,21 +152,22 @@ class DownloaderResumeTest {
 
         assertEquals(600L, pauseAndResume(partial, bytesDownloaded = 600, context = background))
 
-        // Android ends an app that starts it and can't bring it to the foreground
         assertEquals(0, background.serviceStarts)
         assertFalse(jobScheduler.allPendingJobs.single().isUserInitiated)
     }
 
     @Test
-    fun `the foreground service takes a download over from a job that waits`() {
-        val partial = tempFolder.newFile("service.bin").apply { writeBytes(ByteArray(600)) }
+    fun `a job that has just finished isn't started again`() {
+        val partial = tempFolder.newFile("finished.bin").apply { writeBytes(ByteArray(600)) }
         ShadowVisibility.isVisible = false
         pauseAndResume(partial, bytesDownloaded = 600, context = BackgroundContext())
+        ShadowVisibility.isVisible = true
 
-        resume(partial, bytesDownloaded = 600, context = BackgroundContext(allowsService = true))
+        // It has left our registry, but the system still lists it
+        ShadowVisibility.pendingReason = JobScheduler.PENDING_JOB_REASON_EXECUTING
+        UIDTDownloadJobService.promoteWaitingJobs(context)
 
-        assertTrue(jobScheduler.allPendingJobs.isEmpty())
-        assertTrue(partial.exists())
+        assertFalse(jobScheduler.allPendingJobs.single().isUserInitiated)
     }
 
     @Test
@@ -206,7 +208,11 @@ class ShadowVisibility : ShadowJobScheduler.ShadowJobSchedulerImpl() {
     override fun schedule(job: JobInfo): Int =
         if (job.isUserInitiated && !isVisible) JobScheduler.RESULT_FAILURE else super.schedule(job)
 
+    @Implementation
+    fun getPendingJobReason(@Suppress("UNUSED_PARAMETER") jobId: Int): Int = pendingReason
+
     companion object {
         var isVisible = true
+        var pendingReason = JobScheduler.PENDING_JOB_REASON_CONSTRAINT_CONNECTIVITY
     }
 }

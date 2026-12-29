@@ -764,6 +764,12 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       return
     }
 
+    // A job from an earlier start of this download may still wait. Whatever takes the download now
+    // doesn't have to be a job, and that one would later write into the same file
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      synchronized(sharedLock) { UIDTDownloadJobService.cancelJob(reactContext, id) }
+    }
+
     // Resolve redirects if maxRedirects is specified
     if (maxRedirects > 0) {
       logD(NAME, "Resolving redirects for URL: $url (maxRedirects: $maxRedirects)")

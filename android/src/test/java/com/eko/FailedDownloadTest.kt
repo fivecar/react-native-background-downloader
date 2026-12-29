@@ -130,6 +130,18 @@ class FailedDownloadTest {
     }
 
     @Test
+    fun `a download started again leaves nothing of its earlier job`() {
+        start("a")
+        UIDTJobRegistry.saveFurthestByte(context, "a", 500)
+
+        start("a")
+
+        assertEquals(1, jobScheduler.allPendingJobs.size)
+        // Otherwise its first run would be taken for one that had to start over
+        assertEquals(0L, UIDTJobRegistry.loadFurthestByte(context, "a"))
+    }
+
+    @Test
     fun `stop discards the partial file of a failed download`() {
         start("a")
         receive("a", 400)
