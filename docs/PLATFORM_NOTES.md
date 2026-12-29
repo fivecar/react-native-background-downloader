@@ -123,12 +123,27 @@ You can override these headers by providing your own in the `headers` option.
 
 ## Google Play Console Declaration
 
-The library uses Foreground Service permissions. When publishing to Google Play:
+The library's manifest adds the permission `FOREGROUND_SERVICE_DATA_SYNC`. If your app targets Android 14 or later, Google Play asks you to declare what you use it for, with a video. You can do that, or remove the permission.
+
+**To declare it:**
 
 1. Go to **App content** → **Foreground Service** in the Play Console
 2. Select **Yes** for Foreground Service usage
 3. Choose **Data sync** as the type
 4. Select **Network processing** as the task
+
+**To remove it** (v4.7.0 or later), add this to your app's `AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" tools:node="remove" />
+```
+
+The `<manifest>` element needs `xmlns:tools="http://schemas.android.com/tools"` for that. Don't remove it with an earlier version: Android can then end your app when a download starts in the background.
+
+Without the permission, the library doesn't start its foreground service on Android 14 and later. On Android 13 and below nothing changes, since the permission doesn't exist there. What you give up on 14 and later:
+
+- A download that starts while your app is in the background runs as an ordinary job, even when Android would have allowed the service, e.g. while your app plays audio. It may start later.
+- Downloads over the [limit for jobs](#many-concurrent-downloads-android-14) only go on for as long as Android leaves your app's process alone.
 
 ---
 

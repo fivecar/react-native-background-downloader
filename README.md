@@ -851,7 +851,7 @@ Make sure to call `getExistingDownloadTasks()` at app startup and re-attach your
 <details>
 <summary><strong>Google Play Console asking about Foreground Service</strong></summary>
 
-See the [Google Play Console Declaration](#google-play-console-declaration) section for the required steps.
+See [Google Play Console Declaration](./docs/PLATFORM_NOTES.md#google-play-console-declaration). You can declare the permission, or remove it.
 </details>
 
 <details>

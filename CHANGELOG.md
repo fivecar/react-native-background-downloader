@@ -2,6 +2,12 @@
 
 ## v4.7.0
 
+Android only.
+
+### ✨ Features
+
+- Your app can remove the permission `FOREGROUND_SERVICE_DATA_SYNC`, and with it the declaration that Google Play asks for. On Android 14 and later, the library then uses jobs instead of its foreground service. Until now, Android could end an app that did this when a download started in the background. See [Platform Notes](./docs/PLATFORM_NOTES.md#google-play-console-declaration)
+
 ### 🐛 Bug Fixes
 
 - Android 14 and later: a download that was started in the background, e.g. from a headless task or a push message, and that `DownloadManager` can't take, ran without protection and was cut off a few seconds after the app's background work had ended. It now runs as an ordinary job, which continues in several rounds if necessary, and as a user-initiated job once the app is visible. See [Platform Notes](./docs/PLATFORM_NOTES.md#which-mechanism-runs-a-download) ([#9](https://github.com/fivecar/react-native-background-downloader/issues/9))

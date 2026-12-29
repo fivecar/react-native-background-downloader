@@ -1,5 +1,6 @@
 package com.eko
 
+import android.Manifest
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
@@ -7,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
 import com.eko.uidt.UIDTConstants
 import com.eko.uidt.UIDTJobRegistry
@@ -91,9 +93,23 @@ class DownloaderResumeTest {
     }
 
     /** The app is in the background, where Android refuses foreground services too. */
-    private inner class BackgroundContext(private val allowsService: Boolean = false) : ContextWrapper(context) {
-        override fun startForegroundService(service: Intent): ComponentName? =
-            if (allowsService) null else throw IllegalStateException("startForegroundService() not allowed")
+    private inner class BackgroundContext(
+        private val allowsService: Boolean = false,
+        private val hasServicePermission: Boolean = true
+    ) : ContextWrapper(context) {
+        var serviceStarts = 0
+
+        override fun startForegroundService(service: Intent): ComponentName? {
+            serviceStarts++
+            return if (allowsService) null else throw IllegalStateException("startForegroundService() not allowed")
+        }
+
+        override fun checkSelfPermission(permission: String): Int =
+            if (permission != Manifest.permission.FOREGROUND_SERVICE_DATA_SYNC || hasServicePermission) {
+                PackageManager.PERMISSION_GRANTED
+            } else {
+                PackageManager.PERMISSION_DENIED
+            }
     }
 
     @Test
@@ -125,6 +141,19 @@ class DownloaderResumeTest {
         assertTrue(job.isUserInitiated)
         assertEquals(600L, job.extras.getLong(UIDTConstants.KEY_START_BYTE))
         assertEquals("token", UIDTJobRegistry.loadResumeState(context, "paused")?.first?.get("Authorization"))
+    }
+
+    @Test
+    fun `without its permission, the service isn't started and an ordinary job takes the download`() {
+        val partial = tempFolder.newFile("no-permission.bin").apply { writeBytes(ByteArray(600)) }
+        val background = BackgroundContext(allowsService = true, hasServicePermission = false)
+        ShadowVisibility.isVisible = false
+
+        assertEquals(600L, pauseAndResume(partial, bytesDownloaded = 600, context = background))
+
+        // Android ends an app that starts it and can't bring it to the foreground
+        assertEquals(0, background.serviceStarts)
+        assertFalse(jobScheduler.allPendingJobs.single().isUserInitiated)
     }
 
     @Test
