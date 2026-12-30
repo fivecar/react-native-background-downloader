@@ -126,6 +126,7 @@ export class DownloadTask {
 
   onError (params: ErrorHandlerParams) {
     this.state = 'FAILED'
+    this.errorCode = params.errorCode
     this.errorHandler?.(params)
   }
 

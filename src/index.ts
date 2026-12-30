@@ -486,7 +486,7 @@ export const getExistingDownloadTasks = async (): Promise<DownloadTask[]> => {
       }
       case nativeModule.TaskCompleted: {
         if (taskInfo.errorCode) {
-          // It failed while the app was closed. Its error event follows
+          // It failed while the app was closed. Usually its error event follows
           task.state = 'FAILED'
           task.errorCode = taskInfo.errorCode
         } else if (taskInfo.bytesDownloaded === taskInfo.bytesTotal) {
