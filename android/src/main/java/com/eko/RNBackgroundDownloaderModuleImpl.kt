@@ -19,6 +19,7 @@ import com.eko.utils.ReadableConverters
 import com.eko.utils.RedirectResolver
 import com.eko.utils.StorageManager
 import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReadableArray
@@ -233,6 +234,17 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     }
   }
 
+  private val promoteJobsWhenVisible = object : LifecycleEventListener {
+    override fun onHostResume() {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        // Not while a stop or pause removes one of them
+        synchronized(sharedLock) { UIDTDownloadJobService.promoteWaitingJobs(reactContext) }
+      }
+    }
+    override fun onHostPause() = Unit
+    override fun onHostDestroy() = Unit
+  }
+
   // Listener for resumable downloads
   private val resumableDownloadListener = object : ResumableDownloader.DownloadListener {
     override fun onBegin(id: String, expectedBytes: Long, headers: Map<String, String>) {
@@ -364,6 +376,10 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     // Set the listener for resumable downloads (used by the background service)
     downloader.setResumableDownloadListener(resumableDownloadListener)
 
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      reactContext.addLifecycleEventListener(promoteJobsWhenVisible)
+    }
+
     // Note: We don't clean up paused notifications here because they should remain visible
     // showing that downloads are paused. They will be cancelled when download is resumed or stopped.
 
@@ -404,6 +420,7 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
       UIDTUploadJobs.releaseAll(reactContext)
     }
 
+    reactContext.removeLifecycleEventListener(promoteJobsWhenVisible)
     unregisterDownloadReceiver()
     downloader.unbindService()
 
@@ -745,6 +762,12 @@ class RNBackgroundDownloaderModuleImpl(private val reactContext: ReactApplicatio
     if (id == null || url == null || destination == null) {
       logE(NAME, "download: id, url and destination must be set.")
       return
+    }
+
+    // A job from an earlier start of this download may still wait. Whatever takes the download now
+    // doesn't have to be a job, and that one would later write into the same file
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      synchronized(sharedLock) { UIDTDownloadJobService.cancelJob(reactContext, id) }
     }
 
     // Resolve redirects if maxRedirects is specified

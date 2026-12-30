@@ -503,6 +503,8 @@ class ResumableDownloadService : Service() {
   }
 
   private fun updateNotification() {
+    // It goes away together with the foreground, so nothing would remove it
+    if (!isForeground) return
     val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     notificationManager.notify(DownloadConstants.NOTIFICATION_ID, createNotification())
   }

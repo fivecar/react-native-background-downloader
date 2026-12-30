@@ -68,7 +68,9 @@ Android has three of them, and the library picks per download:
 | 14-15 (API 34-35) | UIDT job, falling back to `DownloadManager` | The job can only be scheduled while the app is visible, so a download started from the background runs through `DownloadManager` instead |
 | 13 and below | `DownloadManager`, falling back to the foreground service | The service also takes over when `DownloadManager` refuses the destination path |
 
-A UIDT job is not subject to App Standby quotas, keeps running when the app is backgrounded, and is the only path where the library manages the download's notification, so notification grouping only applies to downloads that run as jobs. A download that resumes after a pause always resumes as a UIDT job on Android 14+, whichever mechanism started it.
+**Downloads started in the background on Android 14 and later:** Android refuses a UIDT job then, and usually the foreground service too. If `DownloadManager` can't take the download either, it runs as an ordinary job. Android gives such a job about 10 minutes at a time, and if the app isn't used much, only every few hours, unless the phone is charging. So a large file can take a day or more. Once your app is visible, the library turns waiting ones into UIDT jobs. A file that has to start over each time, because the server can't resume it, fails as soon as a run gets less far than one before it; `getExistingDownloadTasks()` returns it as paused at the next launch.
+
+A UIDT job is not subject to App Standby quotas, keeps running when the app is backgrounded, and is the only path where the library manages the download's notification, so notification grouping only applies to downloads that run as jobs. A download that you resume while the app is visible resumes as a UIDT job on Android 14+, whichever mechanism started it.
 
 ### Max parallel downloads on Android
 
@@ -84,7 +86,7 @@ Android cuts an app's network a few seconds after it leaves the foreground. Each
 
 ### Foreground Service
 
-The library uses a Foreground Service for pause/resume functionality. This requires:
+On Android 13 and below, the library uses a Foreground Service for pause/resume functionality and for files that `DownloadManager` can't take. On Android 14 and later, jobs do that, and the service is only a fallback. This requires:
 - `FOREGROUND_SERVICE` permission (automatically added)
 - Notification displayed during downloads
 
@@ -121,12 +123,34 @@ You can override these headers by providing your own in the `headers` option.
 
 ## Google Play Console Declaration
 
-The library uses Foreground Service permissions. When publishing to Google Play:
+The library's manifest adds the permission `FOREGROUND_SERVICE_DATA_SYNC`. If your app targets Android 14 or later, Google Play asks you to declare what you use it for. You can do that, or remove the permission.
 
-1. Go to **App content** → **Foreground Service** in the Play Console
-2. Select **Yes** for Foreground Service usage
-3. Choose **Data sync** as the type
-4. Select **Network processing** as the task
+**To declare it,** go to **App content** → **Foreground service permissions** in the Play Console, and choose the task that fits for data sync, for example the upload or download of files. Google also asks for a description, what happens if the task is interrupted or starts later, and a video. See [Google's help page](https://support.google.com/googleplay/android-developer/answer/13392821).
+
+**To remove it** (v4.7.0 or later), add this to your app's `AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" tools:node="remove" />
+```
+
+The `<manifest>` element needs `xmlns:tools="http://schemas.android.com/tools"` for that. With Expo, add this to `app.json` instead:
+
+```json
+"android": { "blockedPermissions": ["android.permission.FOREGROUND_SERVICE_DATA_SYNC"] }
+```
+
+Google Play then shouldn't ask for the data sync declaration any more. If your app has other foreground service permissions, you still declare those.
+
+Only remove this one permission. `FOREGROUND_SERVICE` and the service's `foregroundServiceType` have to stay: without them, Android can end your app when the service starts, also on Android 13 and below.
+
+Without the permission, the library doesn't start its foreground service on Android 14 and later, where jobs do its work, pause and resume included. On Android 13 and below nothing changes, since the permission doesn't exist there. What you give up on 14 and later:
+
+- A download that starts while your app is in the background, and that `DownloadManager` can't take, runs as an ordinary job, even when Android would have allowed the service, e.g. while your app plays audio. It may start later.
+- Downloads over the [limit for jobs](#many-concurrent-downloads-android-14) only go on for as long as Android leaves your app's process alone.
+
+With an earlier version of the library, downloads that start in the background would run without any protection, and could be cut off.
+
+**User-initiated jobs:** on Android 14 and later, the library uses them for downloads while your app is visible. Google Play [only allows them](https://support.google.com/googleplay/android-developer/answer/13315670) for transfers that the user has started. Keep that in mind if your app downloads files by itself.
 
 ---
 

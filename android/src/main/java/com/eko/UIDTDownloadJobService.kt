@@ -57,8 +57,9 @@ open class UIDTDownloadJobService : JobService() {
             startByte: Long = 0,
             totalBytes: Long = -1,
             metadata: String = "{}",
-            isAllowedOverMetered: Boolean
-        ): Boolean = UIDTJobManager.scheduleDownload(context, configId, url, destination, headers, startByte, totalBytes, metadata, isAllowedOverMetered)
+            isAllowedOverMetered: Boolean,
+            isUserInitiated: Boolean = true
+        ): Boolean = UIDTJobManager.scheduleDownload(context, configId, url, destination, headers, startByte, totalBytes, metadata, isAllowedOverMetered, isUserInitiated)
 
         /**
          * Cancel a scheduled UIDT job.
@@ -84,6 +85,8 @@ open class UIDTDownloadJobService : JobService() {
          * Get the metered-network permission of an active UIDT job (null if not active).
          */
         fun getJobIsAllowedOverMetered(configId: String): Boolean? = UIDTJobRegistry.getJobIsAllowedOverMetered(configId)
+
+        fun promoteWaitingJobs(context: Context) = UIDTJobManager.promoteWaitingJobs(context)
 
         /** The metadata of an active job, or null when there is none. */
         fun getJobMetadata(configId: String): String? = UIDTJobRegistry.getJobMetadata(configId)
@@ -177,6 +180,14 @@ open class UIDTDownloadJobService : JobService() {
          * the restarted job resumes from the last saved position instead of byte 0.
          */
         internal const val RESUME_SAVE_INTERVAL_MS = 5_000L
+
+        /**
+         * Whether a run of an ordinary job got less far than an earlier one: Android only gives it
+         * some minutes, and it had to start from the beginning, e.g. because the server can't resume
+         * the file. It would go on like that without end. A lost network says nothing about that.
+         */
+        internal fun isGoingInCircles(stopReason: Int, bytesDownloaded: Long, furthestByte: Long): Boolean =
+            stopReason != JobParameters.STOP_REASON_CONSTRAINT_CONNECTIVITY && bytesDownloaded < furthestByte
 
         internal fun resumeStartByte(savedStartByte: Long, destination: String): Long =
             if (savedStartByte > 0) File(destination).let { if (it.exists()) it.length() else 0L } else 0L
@@ -335,6 +346,13 @@ open class UIDTDownloadJobService : JobService() {
                 val state = jobState.resumableDownloader.getState(configId)
                 if (state != null) {
                     val bytesDownloaded = state.bytesDownloaded.get()
+                    val furthestByte = UIDTJobRegistry.loadFurthestByte(this, configId)
+                    if (!params.isUserInitiatedJob && isGoingInCircles(stopReason, bytesDownloaded, furthestByte)) {
+                        // Ends the job, its notification and its saved state as well
+                        state.listener?.onError(configId, "Android stopped the background download, and it had to start over", -1)
+                        return false
+                    }
+                    UIDTJobRegistry.saveFurthestByte(this, configId, maxOf(bytesDownloaded, furthestByte))
                     // Keep in-memory headers so the same-process reschedule works.
                     UIDTJobRegistry.pendingHeaders[configId] = state.requestedHeaders
                     // Persist to disk so a fresh process can resume from the right position.

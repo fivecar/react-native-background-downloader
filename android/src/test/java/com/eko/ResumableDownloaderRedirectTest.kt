@@ -99,6 +99,7 @@ class ResumableDownloaderRedirectTest {
         assertEquals(requested, state.requestedUrl)
         assertEquals(mapOf("Accept" to "*/*"), state.headers)
         assertEquals("Bearer secret", state.requestedHeaders["Authorization"])
+        assertEquals(listener, state.listener)
         downloader.cancel("moved")
     }
 }

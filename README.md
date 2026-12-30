@@ -818,6 +818,7 @@ Key points:
 - **iOS**: Uses `NSURLSession` for true background downloads
 - **Android**: Uses `DownloadManager` + Foreground Services + SharedPreferences
 - **Pause/Resume**: Works on both platforms (on Android, a resumed download starts over unless the server supports `Range` and identifies the version of the file, see [Platform Notes](./docs/PLATFORM_NOTES.md#pauseresume-implementation))
+- **Large files from servers without `ETag` and `Last-Modified`, in the background on Android 14+**: Android gives a download that starts in the background about 10 minutes at a time. Without either header, the next run can't tell whether the file is still the same, so it starts over. A file that takes longer than one run then only finishes once your app is visible (see [Platform Notes](./docs/PLATFORM_NOTES.md#pauseresume-implementation))
 
 ## ❓ Troubleshooting
 
@@ -851,7 +852,7 @@ Make sure to call `getExistingDownloadTasks()` at app startup and re-attach your
 <details>
 <summary><strong>Google Play Console asking about Foreground Service</strong></summary>
 
-See the [Google Play Console Declaration](#google-play-console-declaration) section for the required steps.
+See [Google Play Console Declaration](./docs/PLATFORM_NOTES.md#google-play-console-declaration). You can declare the permission, or remove it.
 </details>
 
 <details>

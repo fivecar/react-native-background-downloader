@@ -60,6 +60,7 @@ class ResumableDownloaderResumeTest {
   @Volatile private var maxPartSize = Int.MAX_VALUE
   /** How far before the requested position a 206 response starts */
   @Volatile private var partOffset = 0
+  @Volatile private var saysTotalInPart = true
 
   @Before
   fun setUp() {
@@ -109,7 +110,7 @@ class ResumableDownloaderResumeTest {
     val size = minOf(version.bytes.size - start, maxPartSize)
     return response
       .setResponseCode(206)
-      .setHeader("Content-Range", "bytes $start-${start + size - 1}/${version.bytes.size}")
+      .setHeader("Content-Range", "bytes $start-${start + size - 1}/${if (saysTotalInPart) version.bytes.size else "*"}")
       .setBody(Buffer().write(version.bytes, start, size))
   }
 
@@ -294,6 +295,7 @@ class ResumableDownloaderResumeTest {
 
     // A job that is started again still has the size from when it was scheduled. If the server
     // doesn't repeat it, the size of the version that we have counts
+    saysTotalInPart = false
     downloader = newDownloader()
     val outcome = Outcome()
     start(outcome, startByte = partialSize, totalBytes = partialSize)

@@ -22,6 +22,9 @@ import com.eko.utils.ProgressUtils
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 object UIDTJobManager {
 
+    private const val DEFAULT_ESTIMATED_BYTES = 100 * 1024 * 1024L
+    private const val MIN_CHUNK_BYTES = 1024 * 1024L
+
     private val config: NotificationConfig
         get() = UIDTJobRegistry.notificationConfig
 
@@ -152,7 +155,16 @@ object UIDTJobManager {
         val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
         val jobId = UIDTJobIds.jobIdFor(configId, pendingJobs(jobScheduler)) ?: return null
         val pendingJob = jobScheduler.getPendingJob(jobId) ?: return null
+        val info = pendingJobInfo(context, configId, pendingJob) ?: return null
 
+        jobScheduler.cancel(jobId)
+        UIDTJobRegistry.pendingHeaders.remove(configId)
+        UIDTJobRegistry.clearResumeState(context, configId)
+        RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "Cancelled pending UIDT job for $configId (jobId=$jobId) at byte ${info.startByte}")
+        return info
+    }
+
+    private fun pendingJobInfo(context: Context, configId: String, pendingJob: JobInfo): PendingJobInfo? {
         val extras = pendingJob.extras
         // Defensive: the ID came from this job's own extras, but never act on a
         // job that turns out to belong to another download
@@ -167,11 +179,6 @@ object UIDTJobManager {
             ?: emptyMap()
         val startByte = maxOf(resumeState?.second ?: 0L, extras.getLong(UIDTConstants.KEY_START_BYTE, 0))
 
-        jobScheduler.cancel(jobId)
-        UIDTJobRegistry.pendingHeaders.remove(configId)
-        UIDTJobRegistry.clearResumeState(context, configId)
-        RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "Cancelled pending UIDT job for $configId (jobId=$jobId) at byte $startByte")
-
         return PendingJobInfo(
             url = url,
             destination = destination,
@@ -181,6 +188,34 @@ object UIDTJobManager {
             isAllowedOverMetered = extras.getBoolean(UIDTConstants.KEY_IS_ALLOWED_OVER_METERED, true),
             headers = headers
         )
+    }
+
+    /**
+     * Turn ordinary jobs that wait into user-initiated ones, which start at once and have time.
+     * Android only allows that while the app is visible; otherwise they stay as they are.
+     */
+    fun promoteWaitingJobs(context: Context) {
+        val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+        for (job in pendingJobs(jobScheduler).orEmpty()) {
+            val configId = UIDTJobIds.configIdOf(job) ?: continue
+            if (job.isUserInitiated || !isWaiting(jobScheduler, configId, job.id)) continue
+            val info = pendingJobInfo(context, configId, job) ?: continue
+            scheduleDownload(
+                context, configId, info.url, info.destination, info.headers, info.startByte,
+                info.totalBytes, info.metadata, info.isAllowedOverMetered
+            )
+        }
+    }
+
+    /**
+     * Whether the job hasn't been started. The system lists a job that has just finished or been
+     * paused for a moment longer, and starting that one again would overwrite its file.
+     */
+    private fun isWaiting(jobScheduler: JobScheduler, configId: String, jobId: Int): Boolean {
+        if (UIDTJobRegistry.isActiveJob(configId)) return false
+        val reason = jobScheduler.getPendingJobReason(jobId)
+        return reason != JobScheduler.PENDING_JOB_REASON_EXECUTING &&
+            reason != JobScheduler.PENDING_JOB_REASON_INVALID_JOB_ID
     }
 
     /**
@@ -197,6 +232,9 @@ object UIDTJobManager {
      * @param isAllowedOverMetered Whether the transfer may use metered networks (cellular).
      *        When false the job requires an unmetered network, matching
      *        DownloadManager.Request.setAllowedOverMetered(false) semantics.
+     * @param isUserInitiated Android only accepts user-initiated jobs while the app is
+     *        visible. It accepts an ordinary one anytime, but may start it later, and stops it
+     *        after some minutes. It then starts it again, and the download continues.
      * @return true if job was scheduled successfully. Returns false - never throws -
      *         when the app's JobScheduler quota leaves no room for the job, so the
      *         caller falls back to the foreground service.
@@ -210,7 +248,8 @@ object UIDTJobManager {
         startByte: Long = 0,
         totalBytes: Long = -1,
         metadata: String = "{}",
-        isAllowedOverMetered: Boolean
+        isAllowedOverMetered: Boolean,
+        isUserInitiated: Boolean = true
     ): Boolean {
         if (!isUIDTAvailable()) {
             RNBackgroundDownloaderModuleImpl.logW(UIDTConstants.TAG, "UIDT requires Android 14+, falling back to foreground service")
@@ -236,7 +275,7 @@ object UIDTJobManager {
         }
 
         try {
-            return scheduleJob(context, jobScheduler, jobId, configId, url, destination, headers, startByte, totalBytes, metadata, isAllowedOverMetered)
+            return scheduleJob(context, jobScheduler, jobId, configId, url, destination, headers, startByte, totalBytes, metadata, isAllowedOverMetered, isUserInitiated)
         } finally {
             // The job is in the system now (or was rejected), so the reservation
             // has done its job either way
@@ -259,7 +298,8 @@ object UIDTJobManager {
         startByte: Long,
         totalBytes: Long,
         metadata: String,
-        isAllowedOverMetered: Boolean
+        isAllowedOverMetered: Boolean,
+        isUserInitiated: Boolean
     ): Boolean {
         // Store headers for later retrieval (PersistableBundle can't store Map<String, String>).
         // Written before scheduling, not after: onStartJob can run on the main thread
@@ -285,16 +325,23 @@ object UIDTJobManager {
         // behavior as DownloadManager.Request.setAllowedOverMetered(false).
         val networkRequest = NetworkRequestUtils.internetRequest(requireUnmetered = !isAllowedOverMetered)
 
-        // Build the job with UIDT flag
+        val remainingBytes = if (totalBytes > 0) (totalBytes - startByte).coerceAtLeast(1) else DEFAULT_ESTIMATED_BYTES
+
+        // Build the job
         val jobInfo = JobInfo.Builder(jobId, ComponentName(context, UIDTDownloadJobService::class.java))
-            .setUserInitiated(true)
+            .setUserInitiated(isUserInitiated)
             .setRequiredNetwork(networkRequest)
             .setExtras(extras)
-            // Estimate network bytes for better scheduling (use 100MB as default estimate)
-            .setEstimatedNetworkBytes(
-                if (totalBytes > 0) totalBytes else 100 * 1024 * 1024L,
-                0 // Upload bytes
-            )
+            .setEstimatedNetworkBytes(remainingBytes, 0)
+            .apply {
+                // Otherwise Android holds an ordinary job back until it expects all the bytes to
+                // fit into the few minutes that it gets
+                if (!isUserInitiated) {
+                    setMinimumNetworkChunkBytes(minOf(remainingBytes, MIN_CHUNK_BYTES))
+                    // Being stopped is normal here. The default doubles the wait each time, up to 5 hours
+                    setBackoffCriteria(JobInfo.DEFAULT_INITIAL_BACKOFF_MILLIS, JobInfo.BACKOFF_POLICY_LINEAR)
+                }
+            }
             .build()
 
         // Every rejection here is recoverable for us - the caller falls back to the
@@ -312,13 +359,16 @@ object UIDTJobManager {
         val success = result == JobScheduler.RESULT_SUCCESS
 
         if (success) {
-            RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "Scheduled UIDT job for $configId (jobId=$jobId, isAllowedOverMetered=$isAllowedOverMetered)")
+            RNBackgroundDownloaderModuleImpl.logD(UIDTConstants.TAG, "Scheduled UIDT job for $configId (jobId=$jobId, isAllowedOverMetered=$isAllowedOverMetered, isUserInitiated=$isUserInitiated)")
         } else {
             RNBackgroundDownloaderModuleImpl.logE(UIDTConstants.TAG, "Failed to schedule UIDT job for $configId")
             // Nothing will consume the state written above - the download runs
-            // through the foreground service instead - so don't leave it on disk
-            UIDTJobRegistry.pendingHeaders.remove(configId)
-            UIDTJobRegistry.clearResumeState(context, configId)
+            // through the foreground service instead - so don't leave it on disk.
+            // Unless the download still has the job that this one should have replaced
+            if (UIDTJobIds.jobIdOf(configId, pendingJobs(jobScheduler)) == null) {
+                UIDTJobRegistry.pendingHeaders.remove(configId)
+                UIDTJobRegistry.clearResumeState(context, configId)
+            }
         }
 
         return success

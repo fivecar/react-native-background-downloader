@@ -1,16 +1,19 @@
 package com.eko
 
+import android.Manifest
 import android.app.DownloadManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import androidx.annotation.RequiresApi
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.WritableMap
 import java.io.File
@@ -353,19 +356,7 @@ class Downloader(private val context: Context, private val storageManager: com.e
       UIDTDownloadJobService.downloadListener = listener
 
       // Schedule UIDT job
-      val scheduled = UIDTDownloadJobService.scheduleDownload(
-        context = context,
-        configId = info.configId,
-        url = info.url,
-        destination = info.destination,
-        headers = info.headers,
-        startByte = info.bytesDownloaded,
-        totalBytes = info.bytesTotal,
-        metadata = info.metadata,
-        isAllowedOverMetered = info.isAllowedOverMetered
-      )
-
-      if (scheduled) {
+      if (scheduleJob(info, isUserInitiated = true)) {
         RNBackgroundDownloaderModuleImpl.logD(TAG, "Using UIDT job for download: ${info.configId}")
         return true
       }
@@ -385,17 +376,14 @@ class Downloader(private val context: Context, private val storageManager: com.e
     // When isAllowedOverMetered=false the service gates the transfer on an
     // unmetered network via a ConnectivityManager callback (waits like
     // DownloadManager's "queued for WiFi" instead of failing).
-    // First, ensure the service is started as a foreground service
-    // Use a no-op action to just wake up the service
-    val startIntent = Intent(context, ResumableDownloadService::class.java)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      try {
-        context.startForegroundService(startIntent)
-      } catch (e: Exception) {
-        RNBackgroundDownloaderModuleImpl.logW(TAG, "Could not start foreground service: ${e.message}")
-      }
-    } else {
-      context.startService(startIntent)
+    // Without it, a download would only go on for as long as Android leaves the process alone, so
+    // an ordinary job is better then
+    if (!startForegroundService() &&
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+      scheduleJob(info, isUserInitiated = false)
+    ) {
+      RNBackgroundDownloaderModuleImpl.logD(TAG, "Using an ordinary job for download: ${info.configId}")
+      return true
     }
 
     // Now use the direct service call path
@@ -432,6 +420,49 @@ class Downloader(private val context: Context, private val storageManager: com.e
 
     return true
   }
+
+  /**
+   * Bring the service to the foreground, with a blank intent. The work reaches it over the binder.
+   *
+   * @return false if Android doesn't allow it, usually because the app is in the background
+   */
+  private fun startForegroundService(): Boolean {
+    val intent = Intent(context, ResumableDownloadService::class.java)
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+      context.startService(intent)
+      return true
+    }
+    // An app can remove this permission from its manifest. Android would still start the service,
+    // but not let it into the foreground
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+      context.checkSelfPermission(Manifest.permission.FOREGROUND_SERVICE_DATA_SYNC) != PackageManager.PERMISSION_GRANTED
+    ) {
+      RNBackgroundDownloaderModuleImpl.logD(TAG, "The app has no FOREGROUND_SERVICE_DATA_SYNC permission")
+      return false
+    }
+    return try {
+      context.startForegroundService(intent)
+      true
+    } catch (e: Exception) {
+      RNBackgroundDownloaderModuleImpl.logW(TAG, "Could not start foreground service: ${e.message}")
+      false
+    }
+  }
+
+  @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+  private fun scheduleJob(info: PausedDownloadInfo, isUserInitiated: Boolean): Boolean =
+    UIDTDownloadJobService.scheduleDownload(
+      context = context,
+      configId = info.configId,
+      url = info.url,
+      destination = info.destination,
+      headers = info.headers,
+      startByte = info.bytesDownloaded,
+      totalBytes = info.bytesTotal,
+      metadata = info.metadata,
+      isAllowedOverMetered = info.isAllowedOverMetered,
+      isUserInitiated = isUserInitiated
+    )
 
   /**
    * Start a new download using ResumableDownloader (HTTP-based download): a UIDT

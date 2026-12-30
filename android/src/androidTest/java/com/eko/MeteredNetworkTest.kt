@@ -1,6 +1,7 @@
 package com.eko
 
 import android.app.Activity
+import android.app.job.JobScheduler
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -112,14 +113,19 @@ class MeteredNetworkTest {
 
   private fun requests() = JSONArray(askServer("/requests"))
 
-  private fun download(isAllowedOverMetered: Boolean) {
+  private fun download(
+    isAllowedOverMetered: Boolean,
+    isUserInitiated: Boolean = true,
+    path: String = "/file"
+  ) {
     val isScheduled = UIDTDownloadJobService.scheduleDownload(
       context = context,
       configId = ID,
-      url = "$SERVER/file",
+      url = "$SERVER$path",
       destination = destination.path,
       headers = emptyMap(),
-      isAllowedOverMetered = isAllowedOverMetered
+      isAllowedOverMetered = isAllowedOverMetered,
+      isUserInitiated = isUserInitiated
     )
     assertTrue(isScheduled)
   }
@@ -182,6 +188,41 @@ class MeteredNetworkTest {
     assertFinishedWith('a')
     assertEquals("\"a\"", requests().getJSONObject(1).getString("ifRange"))
   }
+
+  @Test
+  fun anOrdinaryJobStartedInTheBackgroundContinuesToo() {
+    activity.close()
+    download(isAllowedOverMetered = false, isUserInitiated = false)
+    loseWifiHalfway()
+    assertNothingHappensWithoutWifi(requestsBefore = 1)
+
+    setWifi(true)
+    assertFinishedWith('a')
+    assertEquals("\"a\"", requests().getJSONObject(1).getString("ifRange"))
+  }
+
+  @Test
+  fun anOrdinaryJobThatStartsOverInEveryRunIsGivenUp() {
+    download(isAllowedOverMetered = true, isUserInitiated = false, path = "/unresumable")
+    assertTrue("the download never got halfway", halfway.await(DOWNLOAD_TIMEOUT_S, TimeUnit.SECONDS))
+    jobScheduler("timeout")
+    waitUntil("the job wasn't scheduled again") {
+      jobScheduler("run -f", jobId().toString())
+      requests().length() == 2
+    }
+    waitUntil("the second run never got any data") { destination.length() in 1 until FILE_SIZE / 2 }
+    jobScheduler("timeout")
+
+    assertTrue("it went on", ended.await(DOWNLOAD_TIMEOUT_S, TimeUnit.SECONDS))
+    assertTrue(error, error!!.contains("start over"))
+    waitUntil("the job is still there") { !UIDTDownloadJobService.isScheduledJob(context, ID) }
+  }
+
+  private fun jobId(): Int? =
+    (context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler).allPendingJobs.singleOrNull()?.id
+
+  private fun jobScheduler(command: String, jobId: String = "") =
+    shell("cmd jobscheduler $command ${context.packageName} $jobId")
 
   private companion object {
     const val ID = "download"
