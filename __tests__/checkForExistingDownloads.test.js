@@ -77,6 +77,24 @@ describe('getExistingDownloadTasks', () => {
     expect(result[0].bytesTotal).toBe(2048)
   })
 
+  test('returns a download that failed while the app was closed as FAILED, with its error code', async () => {
+    RNBackgroundDownloader.getExistingDownloadTasks.mockResolvedValue([
+      {
+        id: 'failed-download-1',
+        state: 3, // TASK_COMPLETED, with an error
+        bytesDownloaded: 0,
+        bytesTotal: 0,
+        metadata: '{}',
+        errorCode: 404,
+      },
+    ])
+
+    const [task] = await getExistingDownloadTasks()
+
+    expect(task.state).toBe('FAILED')
+    expect(task.errorCode).toBe(404)
+  })
+
   test('getExistingDownloadTasks should return suspended tasks as PAUSED', async () => {
     // TaskSuspended (1) should also be returned as PAUSED
     const mockExistingDownloads = [

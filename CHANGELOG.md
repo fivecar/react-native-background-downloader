@@ -9,7 +9,8 @@ iOS only.
 - A download that finished while the app was closed was often missing from `getExistingDownloadTasks()` at the next launch, and its file could still be on its way to its destination, so apps downloaded it again ([#12](https://github.com/fivecar/react-native-background-downloader/issues/12), [#15](https://github.com/fivecar/react-native-background-downloader/issues/15))
   - It's now returned once as a task with the state `DONE`, with its file at the destination, also if that launch doesn't ask for it and only a later one does, and if the file could only be moved after the phone was unlocked. The list of such downloads follows upstream's [30bbdfdc](https://github.com/kesha-antonov/react-native-background-downloader/commit/30bbdfdc).
   - Its `done` callback is called right after the answer. If your app also creates a task with that id before it calls `getExistingDownloadTasks()`, and attaches `done` to both, it can be called twice.
-  - Downloads that failed while the app was closed are returned once too, with their `error` callback right after the answer, and those whose file waits for the phone to be unlocked, with `done` once it's there.
+  - Downloads that failed while the app was closed are returned once too, with the state `FAILED`, their `errorCode`, and the `error` callback right after the answer.
+  - Those whose file waits for the phone to be unlocked are returned as running. Their `done` comes once the file is there.
   - `getExistingDownloadTasks()` waits until iOS has handed over such downloads, for 2 seconds at most.
 - `location` in `done` is right after an app update, too, which can move the app's folders
 

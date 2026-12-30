@@ -1084,11 +1084,9 @@ RCT_EXPORT_METHOD(completeHandler:(nonnull NSString *)jobId resolver:(RCTPromise
     NSMutableArray *foundTasks = [[NSMutableArray alloc] init];
     NSMutableSet *processedIds = [[NSMutableSet alloc] init];
 
-    // Phase 1: Add downloads that have ended already. A failed one counts as running until its event comes, right
-    // after the answer.
+    // Phase 1: Add downloads that have ended already
     for (NSDictionary *download in ended) {
-        BOOL hasFailed = download[@"error"] != nil;
-        [foundTasks addObject:[self createTaskInfoFromRecord:download bytes:download[@"bytes"] state:hasFailed ? NSURLSessionTaskStateRunning : NSURLSessionTaskStateCompleted]];
+        [foundTasks addObject:[self createTaskInfoFromRecord:download bytes:download[@"bytes"] state:NSURLSessionTaskStateCompleted]];
         [processedIds addObject:download[@"id"]];
     }
 
@@ -1220,7 +1218,7 @@ RCT_EXPORT_METHOD(getExistingDownloadTasks: (RCTPromiseResolveBlock)resolve reje
         @"state": @(state),
         @"bytesDownloaded": bytes ?: @0,
         @"bytesTotal": bytes ?: @0,
-        @"errorCode": [NSNull null]
+        @"errorCode": record[@"errorCode"] ?: [NSNull null]
     };
 }
 
@@ -2396,7 +2394,10 @@ RCT_EXPORT_METHOD(getExistingUploadTasks:(RCTPromiseResolveBlock)resolve rejecte
                 }
 
                 if (![fileManager fileExistsAtPath:stagingPath]) {
-                    // Staged file is gone - nothing we can do, drop the record.
+                    // Staged file is gone (iOS can clear the caches): the app has to download it again
+                    NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:@{NSLocalizedDescriptionKey: @"The downloaded file is gone"}];
+                    [self sendDownloadFailedEvent:taskId error:[error localizedDescription] errorCode:@(error.code)];
+                    [self keepIfUnknownToJS:taskId metadata:info[@"metadata"] destination:destinationPath bytes:@0 error:error];
                     [self->pendingMoves removeObjectForKey:taskId];
                     changed = YES;
                     continue;
