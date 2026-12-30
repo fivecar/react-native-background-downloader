@@ -25,6 +25,7 @@ static const NSTimeInterval kResourceTimeoutSeconds = 60 * 60 * 24;  // 1 day - 
 
 // Progress reporting constants
 static const NSTimeInterval kTaskReconciliationDelay = 0.1;  // Delay to allow session tasks to stabilize
+static const NSTimeInterval kFinishedDownloadsTimeout = 2.0; // Max wait for iOS to hand over what finished while the app was closed
 static const float kProgressReportThreshold = 0.01f;         // Report progress every 1% change
 static const NSTimeInterval kCompletionHandlerTimeout = 30.0; // Timeout for completion handler (30 seconds)
 
@@ -54,6 +55,8 @@ static CompletionHandler storedCompletionHandler;
     NSMutableDictionary<NSString *, NSDictionary *> *progressReports;
     NSMutableDictionary<NSString *, NSNumber *> *idToLastBytesMap;
     NSMutableSet<NSString *> *idsToPauseSet;
+    // Downloads that this session's JavaScript has started or got from getExistingDownloadTasks
+    NSMutableSet<NSString *> *idsKnownToJS;
     // Tracks tasks that have already been retried once after a decode error (-1015)
     NSMutableSet<NSString *> *decodeErrorRetriedIds;
     // Stores updated headers for paused tasks (set via updateTaskHeaders)
@@ -235,6 +238,7 @@ static const int kMaxEventRetries = 50;  // 50 retries * 100ms = 5 seconds max w
         idToResumeDataMap = [[NSMutableDictionary alloc] init];
         idToPercentMap = [[NSMutableDictionary alloc] init];
         idsToPauseSet = [[NSMutableSet alloc] init];
+        idsKnownToJS = [[NSMutableSet alloc] init];
 
         progressReports = [[NSMutableDictionary alloc] init];
         idToLastBytesMap = [[NSMutableDictionary alloc] init];
@@ -630,10 +634,18 @@ RCT_EXPORT_METHOD(download: (NSDictionary *) options) {
         // nil means "use the library default" when saving the file (see -nsFileProtectionFromKey:)
         taskConfig.dataProtection = dataProtection;
 
+        // An earlier download with this id that finished while the app was closed, and that nobody asked for
+        for (NSNumber *key in [taskToConfigMap allKeys]) {
+            if ([taskToConfigMap[key].id isEqualToString:identifier] && [self isFinished:taskToConfigMap[key]]) {
+                [taskToConfigMap removeObjectForKey:key];
+            }
+        }
+
         taskToConfigMap[@(task.taskIdentifier)] = taskConfig;
         [storage setData:[self serialize: taskToConfigMap] forKey:ID_TO_CONFIG_MAP_KEY];
 
         self->idToTaskMap[identifier] = task;
+        [idsKnownToJS addObject:identifier];
         idToPercentMap[identifier] = @0.0;
         idToLastBytesMap[identifier] = @0;
 
@@ -957,46 +969,135 @@ RCT_EXPORT_METHOD(completeHandler:(nonnull NSString *)jobId resolver:(RCTPromise
         return;
     }
 
-    [self sendDebugLog:@"getExistingDownloadTasks: calling getTasksWithCompletionHandler" taskId:nil];
-    [urlSession getTasksWithCompletionHandler:^(NSArray<NSURLSessionDataTask *> * _Nonnull dataTasks, NSArray<NSURLSessionUploadTask *> * _Nonnull uploadTasks, NSArray<NSURLSessionDownloadTask *> * _Nonnull downloadTasks) {
-        @synchronized (self->sharedLock) {
-            @try {
-                NSString *logMsg = [NSString stringWithFormat:@"getExistingDownloadTasks: found %lu download tasks", (unsigned long)downloadTasks.count];
-                [self sendDebugLog:logMsg taskId:nil];
+    [self findExistingDownloadTasksUntil:[NSDate dateWithTimeIntervalSinceNow:kFinishedDownloadsTimeout] resolve:resolve reject:reject];
+}
 
-                // Wait for session tasks to stabilize after app restart
-                [NSThread sleepForTimeInterval:kTaskReconciliationDelay];
-
-                NSMutableArray *foundTasks = [[NSMutableArray alloc] init];
-                NSMutableSet *processedIds = [[NSMutableSet alloc] init];
-
-                // Phase 1: Process active download tasks from session
-                for (NSURLSessionDownloadTask *task in downloadTasks) {
-                    RNBGDTaskConfig *taskConfig = [self findAndReconcileTaskConfig:task];
-
-                    if (taskConfig) {
-                        NSURLSessionDownloadTask *mutableTask = task;
-                        [self restoreTaskIfNeeded:&mutableTask];
-                        [self updateTaskMappings:mutableTask config:taskConfig];
-                        [foundTasks addObject:[self createTaskInfo:mutableTask config:taskConfig]];
-                        [processedIds addObject:taskConfig.id];
-                    } else {
-                        [task cancel];
-                    }
-                }
-
-                // Phase 2: Add paused tasks with resume data (not in active session)
-                [self addPausedTasksToResults:foundTasks processedIds:processedIds];
-
-                NSString *resultMsg = [NSString stringWithFormat:@"getExistingDownloadTasks: returning %lu tasks", (unsigned long)foundTasks.count];
-                [self sendDebugLog:resultMsg taskId:nil];
-                resolve(foundTasks);
-            } @catch (NSException *exception) {
-                [self sendDebugLog:[NSString stringWithFormat:@"getExistingDownloadTasks: ERROR - %@", exception.reason] taskId:nil];
-                reject(@"ERR_GET_EXISTING_TASKS", exception.reason, nil);
-            }
+// The file of a download that finished while the app was closed only gets to its destination once iOS has called
+// didFinishDownloadingToURL. Until then the session has a completed task for it, or none at all. So as long as
+// there are such downloads, this looks again until the deadline. An app would otherwise find no file, and start anew.
+- (void)findExistingDownloadTasksUntil:(NSDate *)deadline resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+    // Waits neither on the session's delegate queue nor with sharedLock held, since iOS hands over finished
+    // downloads on that queue, and storing them takes the lock
+    dispatch_time_t nextLook = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kTaskReconciliationDelay * NSEC_PER_SEC));
+    dispatch_after(nextLook, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSURLSession *session = self->urlSession;
+        if (session == nil) {
+            reject(@"ERR_SESSION_NIL", @"URL session was closed", nil);
+            return;
         }
-    }];
+
+        [session getTasksWithCompletionHandler:^(NSArray<NSURLSessionDataTask *> * _Nonnull dataTasks, NSArray<NSURLSessionUploadTask *> * _Nonnull uploadTasks, NSArray<NSURLSessionDownloadTask *> * _Nonnull downloadTasks) {
+            @synchronized (self->sharedLock) {
+                @try {
+                    NSPredicate *isUncompleted = [NSPredicate predicateWithBlock:^BOOL(NSURLSessionDownloadTask *task, NSDictionary *bindings) {
+                        return task.state != NSURLSessionTaskStateCompleted;
+                    }];
+                    BOOL isAwaitingFiles = [self keysWithoutTaskAmong:[downloadTasks filteredArrayUsingPredicate:isUncompleted]].count > 0;
+                    if (isAwaitingFiles && [deadline timeIntervalSinceNow] > 0) {
+                        [self findExistingDownloadTasksUntil:deadline resolve:resolve reject:reject];
+                        return;
+                    }
+
+                    NSArray<NSNumber *> *keysWithoutTask = [self keysWithoutTaskAmong:downloadTasks];
+                    if (keysWithoutTask.count > 0) {
+                        // iOS doesn't know them any more, so waiting for them at each launch would be in vain
+                        [self sendDebugLog:[NSString stringWithFormat:@"getExistingDownloadTasks: forgetting %lu downloads without a task", (unsigned long)keysWithoutTask.count] taskId:nil];
+                        [self->taskToConfigMap removeObjectsForKeys:keysWithoutTask];
+                        [self->storage setData:[self serialize:self->taskToConfigMap] forKey:ID_TO_CONFIG_MAP_KEY];
+                    }
+
+                    NSArray<RNBGDTaskConfig *> *finishedConfigs = [self takeFinishedConfigs];
+                    NSArray<NSDictionary *> *foundTasks = [self reconcileDownloadTasks:downloadTasks finishedConfigs:finishedConfigs];
+                    [self sendDebugLog:[NSString stringWithFormat:@"getExistingDownloadTasks: returning %lu tasks", (unsigned long)foundTasks.count] taskId:nil];
+                    resolve(foundTasks);
+                    // After the answer, so that the app has attached its callbacks to the tasks by then
+                    for (RNBGDTaskConfig *config in finishedConfigs) {
+                        [self sendDownloadCompleteEvent:config bytesDownloaded:config.bytesDownloaded bytesTotal:config.bytesTotal];
+                    }
+                } @catch (NSException *exception) {
+                    [self sendDebugLog:[NSString stringWithFormat:@"getExistingDownloadTasks: ERROR - %@", exception.reason] taskId:nil];
+                    reject(@"ERR_GET_EXISTING_TASKS", exception.reason, nil);
+                }
+            }
+        }];
+    });
+}
+
+- (BOOL)isFinished:(RNBGDTaskConfig *)config {
+    return config.state == NSURLSessionTaskStateCompleted && config.errorCode == 0;
+}
+
+// The downloads that we started and haven't seen the end of, but that have none of these tasks. Paused ones are
+// left out: they have no task either.
+- (NSArray<NSNumber *> *)keysWithoutTaskAmong:(NSArray<NSURLSessionDownloadTask *> *)downloadTasks {
+    NSMutableSet<NSString *> *idsWithTask = [[NSMutableSet alloc] init];
+    for (NSURLSessionDownloadTask *task in downloadTasks) {
+        NSString *configId = task.currentRequest.allHTTPHeaderFields[@"configId"];
+        if (configId != nil) {
+            [idsWithTask addObject:configId];
+        }
+    }
+
+    NSMutableArray<NSNumber *> *keys = [[NSMutableArray alloc] init];
+    for (NSNumber *key in taskToConfigMap) {
+        RNBGDTaskConfig *config = taskToConfigMap[key];
+        BOOL isPaused = config.hasResumeData || idToResumeDataMap[config.id] != nil || [idsToPauseSet containsObject:config.id];
+        if (!isPaused && ![self isFinished:config] && ![idsWithTask containsObject:config.id]) {
+            [keys addObject:key];
+        }
+    }
+    return keys;
+}
+
+// The downloads that finished before JavaScript knew them. They're only returned once.
+- (NSArray<RNBGDTaskConfig *> *)takeFinishedConfigs {
+    NSMutableArray<RNBGDTaskConfig *> *finishedConfigs = [[NSMutableArray alloc] init];
+    for (NSNumber *key in [taskToConfigMap allKeys]) {
+        if ([self isFinished:taskToConfigMap[key]]) {
+            [finishedConfigs addObject:taskToConfigMap[key]];
+            [taskToConfigMap removeObjectForKey:key];
+        }
+    }
+    if (finishedConfigs.count > 0) {
+        [storage setData:[self serialize:taskToConfigMap] forKey:ID_TO_CONFIG_MAP_KEY];
+    }
+    return finishedConfigs;
+}
+
+- (NSArray<NSDictionary *> *)reconcileDownloadTasks:(NSArray<NSURLSessionDownloadTask *> *)downloadTasks finishedConfigs:(NSArray<RNBGDTaskConfig *> *)finishedConfigs {
+    NSMutableArray *foundTasks = [[NSMutableArray alloc] init];
+    NSMutableSet *processedIds = [[NSMutableSet alloc] init];
+
+    // Phase 1: Add downloads that have finished already
+    for (RNBGDTaskConfig *taskConfig in finishedConfigs) {
+        [foundTasks addObject:[self createTaskInfoFromConfig:taskConfig]];
+        [processedIds addObject:taskConfig.id];
+    }
+
+    // Phase 2: Process active download tasks from session
+    for (NSURLSessionDownloadTask *task in downloadTasks) {
+        if ([processedIds containsObject:task.currentRequest.allHTTPHeaderFields[@"configId"]]) {
+            continue;
+        }
+
+        RNBGDTaskConfig *taskConfig = [self findAndReconcileTaskConfig:task];
+
+        if (taskConfig) {
+            NSURLSessionDownloadTask *mutableTask = task;
+            [self restoreTaskIfNeeded:&mutableTask];
+            [self updateTaskMappings:mutableTask config:taskConfig];
+            [foundTasks addObject:[self createTaskInfo:mutableTask config:taskConfig]];
+            [processedIds addObject:taskConfig.id];
+        } else {
+            [task cancel];
+        }
+    }
+
+    // Phase 3: Add paused tasks with resume data (not in active session)
+    [self addPausedTasksToResults:foundTasks processedIds:processedIds];
+
+    [idsKnownToJS addObjectsFromArray:[processedIds allObjects]];
+    return foundTasks;
 }
 
 #ifndef RCT_NEW_ARCH_ENABLED
@@ -1315,10 +1416,35 @@ RCT_EXPORT_METHOD(getExistingDownloadTasks: (RCTPromiseResolveBlock)resolve reje
             [self sendDebugLog:[NSString stringWithFormat:@"didFinishDownloadingToURL: error - %@", error.localizedDescription] taskId:taskConfig.id];
         }
 
+        if (!error && ![idsKnownToJS containsObject:taskConfig.id]) {
+            // Finished while the app was closed. JavaScript has no task for it yet, so it can't take the event.
+            // getExistingDownloadTasks returns it and sends the event, at a later launch if need be
+            taskConfig.state = NSURLSessionTaskStateCompleted;
+            taskConfig.errorCode = 0;
+            taskConfig.bytesDownloaded = downloadTask.countOfBytesReceived;
+            taskConfig.bytesTotal = downloadTask.countOfBytesReceived;
+            [storage setData:[self serialize:taskToConfigMap] forKey:ID_TO_CONFIG_MAP_KEY];
+            return;
+        }
+
         [self sendDownloadCompletionEvent:taskConfig task:downloadTask error:error];
 
         [self removeTaskFromMap:downloadTask];
     }
+}
+
+- (void)sendDownloadCompleteEvent:(RNBGDTaskConfig *)taskConfig bytesDownloaded:(int64_t)bytesDownloaded bytesTotal:(int64_t)bytesTotal {
+    NSDictionary *body = @{
+        @"id": taskConfig.id,
+        @"location": taskConfig.destination,
+        @"bytesDownloaded": @(bytesDownloaded),
+        @"bytesTotal": @(bytesTotal)
+    };
+#ifdef RCT_NEW_ARCH_ENABLED
+    [self safeEmitEvent:@"onDownloadComplete" value:body];
+#else
+    [self sendEventWithName:@"downloadComplete" body:body];
+#endif
 }
 
 - (void)sendDownloadCompletionEvent:(RNBGDTaskConfig *)taskConfig task:(NSURLSessionDownloadTask *)task error:(NSError *)error {
@@ -1337,21 +1463,7 @@ RCT_EXPORT_METHOD(getExistingDownloadTasks: (RCTPromiseResolveBlock)resolve reje
         }];
 #endif
     } else {
-#ifdef RCT_NEW_ARCH_ENABLED
-        [self safeEmitEvent:@"onDownloadComplete" value:@{
-            @"id": taskConfig.id,
-            @"location": taskConfig.destination,
-            @"bytesDownloaded": @(task.countOfBytesReceived),
-            @"bytesTotal": @(task.countOfBytesExpectedToReceive)
-        }];
-#else
-        [self sendEventWithName:@"downloadComplete" body:@{
-            @"id": taskConfig.id,
-            @"location": taskConfig.destination,
-            @"bytesDownloaded": @(task.countOfBytesReceived),
-            @"bytesTotal": @(task.countOfBytesExpectedToReceive)
-        }];
-#endif
+        [self sendDownloadCompleteEvent:taskConfig bytesDownloaded:task.countOfBytesReceived bytesTotal:task.countOfBytesExpectedToReceive];
     }
 }
 

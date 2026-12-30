@@ -258,6 +258,8 @@ for (const task of lostTasks) {
 }
 ```
 
+On iOS, a download that finished while your app was closed is in the list too, with the state `DONE` and its file at the destination. Its `done` callback is called right after you attach it. The list has it only once.
+
 **Uploads:**
 
 ```javascript

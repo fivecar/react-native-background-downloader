@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.7.1
+
+iOS only.
+
+### 🐛 Bug Fixes
+
+- A download that finished while the app was closed was often missing from `getExistingDownloadTasks()` at the next launch, and its file could still be on its way to its destination, so apps downloaded it again. It's now returned once as a task with the state `DONE`, with its file at the destination, also if that launch never asked for it and only a later one does. `getExistingDownloadTasks()` waits for iOS to hand over such downloads, for 2 seconds at most ([#12](https://github.com/fivecar/react-native-background-downloader/issues/12))
+
 ## v4.7.0
 
 Android only.
