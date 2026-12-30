@@ -41,6 +41,7 @@
     [aCoder encodeInteger:self.state forKey:@"state"];
     [aCoder encodeInteger:self.errorCode forKey:@"errorCode"];
     [aCoder encodeBool:self.hasResumeData forKey:@"hasResumeData"];
+    [aCoder encodeBool:self.wasMissing forKey:@"wasMissing"];
 }
 
 - (nullable instancetype)initWithCoder:(nonnull NSCoder *)aDecoder
@@ -61,6 +62,7 @@
         self.state = [aDecoder decodeIntegerForKey:@"state"];
         self.errorCode = [aDecoder decodeIntegerForKey:@"errorCode"];
         self.hasResumeData = [aDecoder decodeBoolForKey:@"hasResumeData"];
+        self.wasMissing = [aDecoder decodeBoolForKey:@"wasMissing"];
     }
 
     return self;

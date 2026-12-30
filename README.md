@@ -258,6 +258,8 @@ for (const task of lostTasks) {
 }
 ```
 
+On iOS, a download that finished while your app was closed is in the list too, with the state `DONE` and its file at the destination. It's in the list only once. Attach `done` right after the `await`, as above, or look at `task.state`; there's no need for both. A download that failed meanwhile is in the list as well, and its `error` callback is called.
+
 **Uploads:**
 
 ```javascript

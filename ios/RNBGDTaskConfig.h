@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NSInteger state;
 @property (nonatomic, assign) NSInteger errorCode;
 @property (nonatomic, assign) BOOL hasResumeData;
+// At an earlier launch, iOS neither had a task for this download nor handed over its file in time.
+@property (nonatomic, assign) BOOL wasMissing;
 // iOS Data Protection level key for the saved file
 // (e.g. NSFileProtectionCompleteUntilFirstUserAuthentication). nil = library default.
 @property (nonatomic, copy, nullable) NSString *dataProtection;
